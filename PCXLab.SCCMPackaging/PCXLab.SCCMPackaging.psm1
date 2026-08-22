@@ -1,0 +1,608 @@
+#Requires -Version 5.1
+Set-StrictMode -Version Latest
+
+Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+
+$script:ModuleRoot = $PSScriptRoot
+$script:TemplateRoot = Join-Path $PSScriptRoot 'Templates'
+
+#region Logging
+
+function Write-PCXLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [ValidateSet('Info', 'Warning', 'Error')][string]$Level = 'Info'
+    )
+
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 's'), $Level.ToUpper(), $Message
+    switch ($Level) {
+        'Warning' { Write-Warning $Message }
+        'Error' { Write-Error $Message }
+        default { Write-Verbose $Message -Verbose }
+    }
+
+    if ($script:LogPath) {
+        Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8
+    }
+}
+
+function Set-PCXLogPath {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $directory = Split-Path -Path $Path -Parent
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) {
+        New-Item -Path $directory -ItemType Directory -Force | Out-Null
+    }
+    $script:LogPath = $Path
+}
+
+#endregion
+
+#region Source inspection
+
+function Get-PCXMsiProperty {
+    <#
+    .SYNOPSIS
+        Reads a property out of an MSI database without installing it.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Property
+    )
+
+    $installer = $null
+    $database = $null
+    $view = $null
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $database = $installer.GetType().InvokeMember(
+            'OpenDatabase', 'InvokeMethod', $null, $installer, @($Path, 0))
+        $query = "SELECT Value FROM Property WHERE Property = '$Property'"
+        $view = $database.GetType().InvokeMember(
+            'OpenView', 'InvokeMethod', $null, $database, @($query))
+        $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
+        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+        if ($null -eq $record) { return $null }
+        return $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+    }
+    catch {
+        Write-PCXLog -Message "Unable to read MSI property '$Property' from '$Path': $($_.Exception.Message)" -Level Warning
+        return $null
+    }
+    finally {
+        foreach ($comObject in @($view, $database, $installer)) {
+            if ($comObject) {
+                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($comObject)
+            }
+        }
+    }
+}
+
+function Get-PCXInstaller {
+    <#
+    .SYNOPSIS
+        Finds the primary installer inside a package source folder.
+    .DESCRIPTION
+        MSI files win over EXE files. When several candidates exist the largest
+        file is used, which in practice is the real payload rather than a helper.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$SourcePath)
+
+    $files = Get-ChildItem -LiteralPath $SourcePath -File -Recurse -ErrorAction Stop |
+        Where-Object { $_.Extension -in '.msi', '.exe' }
+
+    if (-not $files) { return $null }
+
+    $msi = $files | Where-Object Extension -EQ '.msi' | Sort-Object Length -Descending | Select-Object -First 1
+    if ($msi) {
+        return [pscustomobject]@{
+            Path        = $msi.FullName
+            FileName    = $msi.Name
+            Type        = 'MSI'
+            ProductCode = Get-PCXMsiProperty -Path $msi.FullName -Property 'ProductCode'
+            ProductName = Get-PCXMsiProperty -Path $msi.FullName -Property 'ProductName'
+            Version     = Get-PCXMsiProperty -Path $msi.FullName -Property 'ProductVersion'
+            Publisher   = Get-PCXMsiProperty -Path $msi.FullName -Property 'Manufacturer'
+        }
+    }
+
+    $exe = $files | Sort-Object Length -Descending | Select-Object -First 1
+    $info = $exe.VersionInfo
+    return [pscustomobject]@{
+        Path        = $exe.FullName
+        FileName    = $exe.Name
+        Type        = 'EXE'
+        ProductCode = $null
+        ProductName = $info.ProductName
+        Version     = $info.ProductVersion
+        Publisher   = $info.CompanyName
+    }
+}
+
+function Get-PCXSourceMetadata {
+    <#
+    .SYNOPSIS
+        Derives package metadata from a package source path.
+    .DESCRIPTION
+        The source share follows the convention
+        \\<server>\Package_Source\Applications\<Company>\<Product> <Version>
+        so company, product and version are read from the folder names first and
+        only fall back to installer metadata when the convention is not followed.
+    .EXAMPLE
+        Get-PCXSourceMetadata -SourcePath '\\srv\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0'
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [string]$PackageNamePrefix = 'PKG'
+    )
+
+    if (-not (Test-Path -LiteralPath $SourcePath)) {
+        throw "Source path '$SourcePath' was not found."
+    }
+
+    $leaf = Split-Path -Path $SourcePath.TrimEnd('\') -Leaf
+    $company = Split-Path -Path (Split-Path -Path $SourcePath.TrimEnd('\') -Parent) -Leaf
+
+    $product = $leaf
+    $version = $null
+    if ($leaf -match '^(?<product>.+?)[ _-]+(?<version>\d+(\.\d+){1,3})$') {
+        $product = $Matches['product'].Trim()
+        $version = $Matches['version']
+    }
+
+    $installer = Get-PCXInstaller -SourcePath $SourcePath
+    if ($installer) {
+        if (-not $version -and $installer.Version) { $version = $installer.Version }
+        if (-not $product -and $installer.ProductName) { $product = $installer.ProductName }
+        if (-not $company -and $installer.Publisher) { $company = $installer.Publisher }
+    }
+
+    $packageName = (@($PackageNamePrefix, $company, $product, $version) |
+        Where-Object { $_ }) -join ' '
+
+    [pscustomobject]@{
+        SourcePath  = $SourcePath
+        PackageName = $packageName
+        Company     = $company
+        Product     = $product
+        Version     = $version
+        Installer   = $installer
+    }
+}
+
+#endregion
+
+#region Script generation
+
+function Get-PCXSilentArgument {
+    <#
+    .SYNOPSIS
+        Best-effort silent switch for a non-MSI installer.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+
+    if ($text -match 'Inno Setup') { return '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' }
+    if ($text -match 'Nullsoft\.NSIS') { return '/S' }
+    if ($text -match 'InstallShield') { return '/s /v"/qn"' }
+    return '/S'
+}
+
+function New-PCXPackageScript {
+    <#
+    .SYNOPSIS
+        Writes Install.ps1, Uninstall.ps1 and (optionally) Upgrade.ps1 into the source folder.
+    .DESCRIPTION
+        The generated scripts are what the SCCM program command lines call, so
+        they are self-contained: they resolve their own folder, log to
+        C:\Windows\Logs\PCXLab and return the installer exit code untouched so
+        that 3010 still surfaces as a soft reboot in SCCM.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][pscustomobject]$Metadata,
+        [switch]$IncludeUpgrade,
+        [switch]$Force
+    )
+
+    $installer = $Metadata.Installer
+    if (-not $installer) {
+        throw "No .msi or .exe installer was found under '$($Metadata.SourcePath)'."
+    }
+
+    $relativePath = $installer.Path.Substring($Metadata.SourcePath.TrimEnd('\').Length).TrimStart('\')
+    $silentArguments = if ($installer.Type -eq 'MSI') { '/qn /norestart' } else { Get-PCXSilentArgument -Path $installer.Path }
+
+    $tokens = @{
+        '{{PackageName}}'     = $Metadata.PackageName
+        '{{Company}}'         = [string]$Metadata.Company
+        '{{Product}}'         = [string]$Metadata.Product
+        '{{Version}}'         = [string]$Metadata.Version
+        '{{InstallerType}}'   = $installer.Type
+        '{{InstallerFile}}'   = $relativePath
+        '{{ProductCode}}'     = [string]$installer.ProductCode
+        '{{SilentArguments}}' = $silentArguments
+        '{{GeneratedOn}}'     = (Get-Date -Format 'u')
+    }
+
+    $templates = [ordered]@{
+        'Install.ps1'   = 'Install.ps1.template'
+        'Uninstall.ps1' = 'Uninstall.ps1.template'
+    }
+    if ($IncludeUpgrade) { $templates['Upgrade.ps1'] = 'Upgrade.ps1.template' }
+
+    $created = foreach ($name in $templates.Keys) {
+        $destination = Join-Path $Metadata.SourcePath $name
+        if ((Test-Path -LiteralPath $destination) -and -not $Force) {
+            Write-PCXLog -Message "Skipping '$destination' because it already exists. Use -Force to overwrite." -Level Warning
+            continue
+        }
+
+        $content = Get-Content -LiteralPath (Join-Path $script:TemplateRoot $templates[$name]) -Raw
+        foreach ($token in $tokens.Keys) {
+            $content = $content.Replace($token, $tokens[$token])
+        }
+
+        if ($PSCmdlet.ShouldProcess($destination, 'Write package script')) {
+            Set-Content -LiteralPath $destination -Value $content -Encoding UTF8
+            Write-PCXLog -Message "Wrote $destination"
+        }
+        $destination
+    }
+
+    $created
+}
+
+#endregion
+
+#region ConfigMgr
+
+function Connect-PCXConfigMgr {
+    <#
+    .SYNOPSIS
+        Imports the ConfigurationManager module and switches to the site drive.
+    .DESCRIPTION
+        The cmdlet library supports PowerShell 7 from ConfigMgr 2010 onwards, but
+        some builds still declare the module as Desktop edition only, so the
+        import falls back to -SkipEditionCheck.
+    #>
+    [CmdletBinding()]
+    param([string]$SiteCode, [string]$SiteServer = $env:COMPUTERNAME)
+
+    if (-not (Get-Module -Name ConfigurationManager)) {
+        if (-not $env:SMS_ADMIN_UI_PATH) {
+            throw 'SMS_ADMIN_UI_PATH is not set; the ConfigMgr console does not appear to be installed.'
+        }
+        $modulePath = Join-Path (Split-Path $env:SMS_ADMIN_UI_PATH -Parent) 'ConfigurationManager.psd1'
+        if (-not (Test-Path -LiteralPath $modulePath)) {
+            throw 'The ConfigMgr console (and its PowerShell module) is not installed on this machine.'
+        }
+        try {
+            Import-Module $modulePath -ErrorAction Stop
+        }
+        catch {
+            Write-PCXLog -Message "Retrying the ConfigurationManager import with -SkipEditionCheck: $($_.Exception.Message)" -Level Warning
+            Import-Module $modulePath -SkipEditionCheck -ErrorAction Stop
+        }
+    }
+
+    if (-not $SiteCode) {
+        $SiteCode = (Get-PSDrive -PSProvider CMSite | Select-Object -First 1).Name
+    }
+    if (-not $SiteCode) {
+        throw 'No ConfigMgr site drive is available; pass -SiteCode explicitly.'
+    }
+
+    if (-not (Get-PSDrive -Name $SiteCode -ErrorAction SilentlyContinue)) {
+        New-PSDrive -Name $SiteCode -PSProvider CMSite -Root $SiteServer -Scope Script | Out-Null
+    }
+
+    Set-Location "$($SiteCode):\"
+    $SiteCode
+}
+
+function Get-PCXDistributionPointGroup {
+    [CmdletBinding()]
+    param([string]$SiteCode)
+
+    try {
+        $location = Get-Location
+        Connect-PCXConfigMgr -SiteCode $SiteCode | Out-Null
+        Get-CMDistributionPointGroup | Select-Object -ExpandProperty Name | Sort-Object
+    }
+    catch {
+        Write-PCXLog -Message "Unable to enumerate distribution point groups: $($_.Exception.Message)" -Level Warning
+        @()
+    }
+    finally {
+        if ($location) { Set-Location $location }
+    }
+}
+
+function New-PCXPackage {
+    <#
+    .SYNOPSIS
+        Creates an SCCM package (packaging mode) with install/uninstall/upgrade programs.
+    .DESCRIPTION
+        Generates the deployment scripts in the source folder, creates the
+        package and one standard program per script, then distributes the
+        content to the requested distribution point group.
+    .EXAMPLE
+        New-PCXPackage -SourcePath '\\srv\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0' `
+                       -DistributionPointGroupName 'All Mangalore DPs' -IncludeUpgrade
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [string]$PackageName,
+        [string]$Company,
+        [string]$Product,
+        [string]$Version,
+        [string]$DistributionPointGroupName,
+        [switch]$IncludeUpgrade,
+        [switch]$Force,
+        [string]$SiteCode,
+        [ValidateNotNullOrEmpty()][string]$ClientShell = 'powershell.exe'
+    )
+
+    $metadata = Get-PCXSourceMetadata -SourcePath $SourcePath
+    if ($PackageName) { $metadata.PackageName = $PackageName }
+    if ($Company) { $metadata.Company = $Company }
+    if ($Product) { $metadata.Product = $Product }
+    if ($Version) { $metadata.Version = $Version }
+
+    Set-PCXLogPath -Path (Join-Path $env:TEMP ('PCXLab-{0}.log' -f (Get-Date -Format 'yyyyMMdd')))
+
+    $scripts = New-PCXPackageScript -Metadata $metadata -IncludeUpgrade:$IncludeUpgrade -Force:$Force
+
+    $location = Get-Location
+    try {
+        Connect-PCXConfigMgr -SiteCode $SiteCode | Out-Null
+
+        if (Get-CMPackage -Name $metadata.PackageName -Fast -ErrorAction SilentlyContinue) {
+            throw "A package named '$($metadata.PackageName)' already exists."
+        }
+
+        if (-not $PSCmdlet.ShouldProcess($metadata.PackageName, 'Create ConfigMgr package')) { return }
+
+        $package = New-CMPackage -Name $metadata.PackageName `
+            -Manufacturer $metadata.Company `
+            -Version $metadata.Version `
+            -Path $metadata.SourcePath `
+            -Description "Created by PCXLab SCCM Package Tool on $(Get-Date -Format 'u')"
+
+        Write-PCXLog -Message "Created package $($package.PackageID) - $($metadata.PackageName)"
+
+        foreach ($script in $scripts) {
+            $scriptName = Split-Path -Path $script -Leaf
+            $action = [System.IO.Path]::GetFileNameWithoutExtension($scriptName)
+            New-CMProgram -PackageId $package.PackageID `
+                -StandardProgramName "$action $($metadata.Product) $($metadata.Version)" `
+                -CommandLine "$ClientShell -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `".\$scriptName`"" `
+                -RunType Hidden `
+                -ProgramRunType WhetherOrNotUserIsLoggedOn `
+                -RunMode RunWithAdministrativeRights `
+                -DriveMode RunWithUnc | Out-Null
+            Write-PCXLog -Message "Created program '$action' for $($package.PackageID)"
+        }
+
+        if ($DistributionPointGroupName) {
+            Start-CMContentDistribution -PackageId $package.PackageID `
+                -DistributionPointGroupName $DistributionPointGroupName
+            Write-PCXLog -Message "Distributed $($package.PackageID) to '$DistributionPointGroupName'"
+        }
+
+        [pscustomobject]@{
+            PackageID   = $package.PackageID
+            PackageName = $metadata.PackageName
+            SourcePath  = $metadata.SourcePath
+            Scripts     = $scripts
+        }
+    }
+    finally {
+        Set-Location $location
+    }
+}
+
+#endregion
+
+#region GUI
+
+function Show-PCXPackageTool {
+    <#
+    .SYNOPSIS
+        Shows the PCXLab SCCM Package Tool window.
+    .DESCRIPTION
+        The operator picks (or types) the package source path; company, product,
+        version and package name are populated from it and stay editable.
+
+        WinForms needs a single threaded apartment. pwsh.exe starts in MTA, so
+        the window is created on a dedicated STA thread when the current one is
+        not already STA.
+    #>
+    [CmdletBinding()]
+    param([string]$SiteCode)
+
+    if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA) {
+        Write-PCXLog -Message 'Current runspace is MTA; showing the window on a dedicated STA thread.'
+        Show-PCXPackageToolSta -SiteCode $SiteCode
+        return
+    }
+
+    $form = New-Object System.Windows.Forms.Form -Property @{
+        Text            = 'PCXLab SCCM Package Tool'
+        ClientSize      = New-Object System.Drawing.Size(460, 470)
+        StartPosition   = 'CenterScreen'
+        FormBorderStyle = 'FixedDialog'
+        MaximizeBox     = $false
+        Font            = New-Object System.Drawing.Font('Segoe UI', 9)
+    }
+
+    $y = 15
+    $controls = @{}
+    foreach ($field in 'Source Path', 'Package Name', 'Company', 'Product', 'Version') {
+        $label = New-Object System.Windows.Forms.Label -Property @{
+            Text     = "$($field):"
+            Location = New-Object System.Drawing.Point(15, $y)
+            AutoSize = $true
+        }
+        $textBoxWidth = if ($field -eq 'Source Path') { 340 } else { 425 }
+        $textBox = New-Object System.Windows.Forms.TextBox -Property @{
+            Location = New-Object System.Drawing.Point(15, ($y + 20))
+            Size     = New-Object System.Drawing.Size($textBoxWidth, 24)
+        }
+        $form.Controls.AddRange(@($label, $textBox))
+        $controls[$field] = $textBox
+        $y += 62
+    }
+
+    $browse = New-Object System.Windows.Forms.Button -Property @{
+        Text     = '...'
+        Location = New-Object System.Drawing.Point(365, 33)
+        Size     = New-Object System.Drawing.Size(75, 25)
+    }
+    $form.Controls.Add($browse)
+
+    $groupLabel = New-Object System.Windows.Forms.Label -Property @{
+        Text     = 'Distribution Point Group:'
+        Location = New-Object System.Drawing.Point(15, $y)
+        AutoSize = $true
+    }
+    $groupBox = New-Object System.Windows.Forms.ComboBox -Property @{
+        Location      = New-Object System.Drawing.Point(15, ($y + 20))
+        Size          = New-Object System.Drawing.Size(425, 24)
+        DropDownStyle = 'DropDown'
+    }
+    $y += 62
+
+    $upgradeCheck = New-Object System.Windows.Forms.CheckBox -Property @{
+        Text     = 'Create upgrade script and program'
+        Location = New-Object System.Drawing.Point(15, $y)
+        AutoSize = $true
+    }
+    $y += 30
+
+    $create = New-Object System.Windows.Forms.Button -Property @{
+        Text     = 'Create Package'
+        Location = New-Object System.Drawing.Point(15, $y)
+        Size     = New-Object System.Drawing.Size(425, 32)
+    }
+    $y += 40
+
+    $status = New-Object System.Windows.Forms.Label -Property @{
+        Location  = New-Object System.Drawing.Point(15, $y)
+        Size      = New-Object System.Drawing.Size(425, 40)
+        ForeColor = [System.Drawing.Color]::DimGray
+    }
+
+    $form.Controls.AddRange(@($groupLabel, $groupBox, $upgradeCheck, $create, $status))
+
+    $populate = {
+        $sourcePath = $controls['Source Path'].Text.Trim()
+        if (-not $sourcePath) { return }
+        try {
+            $metadata = Get-PCXSourceMetadata -SourcePath $sourcePath
+            $controls['Package Name'].Text = $metadata.PackageName
+            $controls['Company'].Text = $metadata.Company
+            $controls['Product'].Text = $metadata.Product
+            $controls['Version'].Text = $metadata.Version
+            $status.Text = if ($metadata.Installer) {
+                "Detected $($metadata.Installer.Type) installer: $($metadata.Installer.FileName)"
+            }
+            else {
+                'No .msi or .exe installer found in the source folder.'
+            }
+        }
+        catch {
+            $status.Text = $_.Exception.Message
+        }
+    }
+
+    $browse.Add_Click({
+            $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dialog.Description = 'Select the package source folder'
+            if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $controls['Source Path'].Text = $dialog.SelectedPath
+                & $populate
+            }
+        })
+    $controls['Source Path'].Add_Leave($populate)
+
+    $create.Add_Click({
+            $status.ForeColor = [System.Drawing.Color]::DimGray
+            $status.Text = 'Creating package...'
+            $form.Refresh()
+            try {
+                $result = New-PCXPackage -SourcePath $controls['Source Path'].Text.Trim() `
+                    -PackageName $controls['Package Name'].Text.Trim() `
+                    -Company $controls['Company'].Text.Trim() `
+                    -Product $controls['Product'].Text.Trim() `
+                    -Version $controls['Version'].Text.Trim() `
+                    -DistributionPointGroupName $groupBox.Text.Trim() `
+                    -IncludeUpgrade:$upgradeCheck.Checked `
+                    -SiteCode $SiteCode
+                $status.Text = "Created $($result.PackageID) - $($result.PackageName)"
+            }
+            catch {
+                $status.ForeColor = [System.Drawing.Color]::Firebrick
+                $status.Text = $_.Exception.Message
+            }
+        })
+
+    foreach ($group in Get-PCXDistributionPointGroup -SiteCode $SiteCode) {
+        $groupBox.Items.Add($group) | Out-Null
+    }
+    if ($groupBox.Items.Count -gt 0) { $groupBox.SelectedIndex = 0 }
+
+    [void]$form.ShowDialog()
+    $form.Dispose()
+}
+
+function Show-PCXPackageToolSta {
+    <#
+    .SYNOPSIS
+        Runs Show-PCXPackageTool in an STA runspace.
+    #>
+    [CmdletBinding()]
+    param([string]$SiteCode)
+
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
+    $runspace.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+    $runspace.Open()
+
+    $shell = [powershell]::Create()
+    $shell.Runspace = $runspace
+    [void]$shell.AddScript({
+            param($ModulePath, $SiteCode)
+            Import-Module $ModulePath -Force
+            Show-PCXPackageTool -SiteCode $SiteCode
+        }).AddArgument((Join-Path $script:ModuleRoot 'PCXLab.SCCMPackaging.psd1')).AddArgument($SiteCode)
+
+    try {
+        $shell.Invoke()
+        foreach ($record in $shell.Streams.Error) {
+            Write-PCXLog -Message $record.ToString() -Level Warning
+        }
+    }
+    finally {
+        $shell.Dispose()
+        $runspace.Dispose()
+    }
+}
+
+#endregion
+
+Export-ModuleMember -Function Show-PCXPackageTool, New-PCXPackage, New-PCXPackageScript,
+Get-PCXSourceMetadata, Get-PCXInstaller, Get-PCXDistributionPointGroup, Connect-PCXConfigMgr,
+Set-PCXLogPath
