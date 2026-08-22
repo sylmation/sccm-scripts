@@ -271,16 +271,29 @@ function Connect-PCXConfigMgr {
     <#
     .SYNOPSIS
         Imports the ConfigurationManager module and switches to the site drive.
+    .DESCRIPTION
+        The cmdlet library supports PowerShell 7 from ConfigMgr 2010 onwards, but
+        some builds still declare the module as Desktop edition only, so the
+        import falls back to -SkipEditionCheck.
     #>
     [CmdletBinding()]
     param([string]$SiteCode, [string]$SiteServer = $env:COMPUTERNAME)
 
     if (-not (Get-Module -Name ConfigurationManager)) {
+        if (-not $env:SMS_ADMIN_UI_PATH) {
+            throw 'SMS_ADMIN_UI_PATH is not set; the ConfigMgr console does not appear to be installed.'
+        }
         $modulePath = Join-Path (Split-Path $env:SMS_ADMIN_UI_PATH -Parent) 'ConfigurationManager.psd1'
         if (-not (Test-Path -LiteralPath $modulePath)) {
             throw 'The ConfigMgr console (and its PowerShell module) is not installed on this machine.'
         }
-        Import-Module $modulePath -ErrorAction Stop
+        try {
+            Import-Module $modulePath -ErrorAction Stop
+        }
+        catch {
+            Write-PCXLog -Message "Retrying the ConfigurationManager import with -SkipEditionCheck: $($_.Exception.Message)" -Level Warning
+            Import-Module $modulePath -SkipEditionCheck -ErrorAction Stop
+        }
     }
 
     if (-not $SiteCode) {
@@ -338,7 +351,8 @@ function New-PCXPackage {
         [string]$DistributionPointGroupName,
         [switch]$IncludeUpgrade,
         [switch]$Force,
-        [string]$SiteCode
+        [string]$SiteCode,
+        [ValidateNotNullOrEmpty()][string]$ClientShell = 'powershell.exe'
     )
 
     $metadata = Get-PCXSourceMetadata -SourcePath $SourcePath
@@ -374,7 +388,7 @@ function New-PCXPackage {
             $action = [System.IO.Path]::GetFileNameWithoutExtension($scriptName)
             New-CMProgram -PackageId $package.PackageID `
                 -StandardProgramName "$action $($metadata.Product) $($metadata.Version)" `
-                -CommandLine "powershell.exe -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `".\$scriptName`"" `
+                -CommandLine "$ClientShell -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `".\$scriptName`"" `
                 -RunType Hidden `
                 -ProgramRunType WhetherOrNotUserIsLoggedOn `
                 -RunMode RunWithAdministrativeRights `
@@ -411,9 +425,19 @@ function Show-PCXPackageTool {
     .DESCRIPTION
         The operator picks (or types) the package source path; company, product,
         version and package name are populated from it and stay editable.
+
+        WinForms needs a single threaded apartment. pwsh.exe starts in MTA, so
+        the window is created on a dedicated STA thread when the current one is
+        not already STA.
     #>
     [CmdletBinding()]
     param([string]$SiteCode)
+
+    if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA) {
+        Write-PCXLog -Message 'Current runspace is MTA; showing the window on a dedicated STA thread.'
+        Show-PCXPackageToolSta -SiteCode $SiteCode
+        return
+    }
 
     $form = New-Object System.Windows.Forms.Form -Property @{
         Text            = 'PCXLab SCCM Package Tool'
@@ -544,7 +568,41 @@ function Show-PCXPackageTool {
     $form.Dispose()
 }
 
+function Show-PCXPackageToolSta {
+    <#
+    .SYNOPSIS
+        Runs Show-PCXPackageTool in an STA runspace.
+    #>
+    [CmdletBinding()]
+    param([string]$SiteCode)
+
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
+    $runspace.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+    $runspace.Open()
+
+    $shell = [powershell]::Create()
+    $shell.Runspace = $runspace
+    [void]$shell.AddScript({
+            param($ModulePath, $SiteCode)
+            Import-Module $ModulePath -Force
+            Show-PCXPackageTool -SiteCode $SiteCode
+        }).AddArgument((Join-Path $script:ModuleRoot 'PCXLab.SCCMPackaging.psd1')).AddArgument($SiteCode)
+
+    try {
+        $shell.Invoke()
+        foreach ($record in $shell.Streams.Error) {
+            Write-PCXLog -Message $record.ToString() -Level Warning
+        }
+    }
+    finally {
+        $shell.Dispose()
+        $runspace.Dispose()
+    }
+}
+
 #endregion
 
 Export-ModuleMember -Function Show-PCXPackageTool, New-PCXPackage, New-PCXPackageScript,
-Get-PCXSourceMetadata, Get-PCXInstaller, Get-PCXDistributionPointGroup, Connect-PCXConfigMgr
+Get-PCXSourceMetadata, Get-PCXInstaller, Get-PCXDistributionPointGroup, Connect-PCXConfigMgr,
+Set-PCXLogPath

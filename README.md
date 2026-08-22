@@ -13,10 +13,28 @@ software source folder, complete with generated install, uninstall and upgrade s
 
 ## Requirements
 
-- Windows PowerShell 5.1 (the ConfigMgr module is not supported on PowerShell 7).
+- Windows PowerShell 5.1 **or** PowerShell 7 (`pwsh.exe`) on Windows.
 - The ConfigMgr console installed on the machine running the tool (provides the
-  `ConfigurationManager` module and the `CMSite` provider).
+  `ConfigurationManager` module and the `CMSite` provider), version 2010 or later for
+  PowerShell 7. From 2103 the module also requires .NET Framework 4.7.2 or later.
 - Read/write access to the package source share and rights to create packages in the site.
+
+### PowerShell 7 notes
+
+The ConfigMgr cmdlet library supports PowerShell 7 from version 2010 onwards, and none of the
+cmdlets used here are on Microsoft's [unsupported
+list](https://learn.microsoft.com/en-us/powershell/sccm/overview?view=sccm-ps#cmdlets-that-dont-support-powershell-version-7)
+(which is the `Import-CM*`/`Export-CM*` and reporting service point cmdlets). Two PowerShell 7
+differences are handled by the module:
+
+- `pwsh.exe` starts in a multi threaded apartment, and WinForms requires STA, so the GUI is
+  created on a dedicated STA runspace when the caller is not already STA.
+- Some builds ship `ConfigurationManager.psd1` marked as Desktop edition only, so the import
+  retries with `-SkipEditionCheck`.
+
+The program command lines that SCCM runs on clients still use `powershell.exe`, because PowerShell
+7 is not present on a stock Windows client. Pass `-ClientShell pwsh.exe` to `New-PCXPackage` if
+your clients do have it.
 
 ## Usage
 
