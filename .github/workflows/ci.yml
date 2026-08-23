@@ -24,8 +24,11 @@ jobs:
 
       - name: Install Pester and PSScriptAnalyzer
         run: |
-          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-          Install-PackageProvider -Name NuGet -Force -Scope CurrentUser | Out-Null
+          if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            # Windows PowerShell needs TLS 1.2 and the NuGet provider before it can reach the gallery.
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
+          }
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
           Install-Module PSScriptAnalyzer -MinimumVersion 1.21.0 -Scope CurrentUser -Force
