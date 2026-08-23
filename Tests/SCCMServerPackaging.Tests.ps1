@@ -19,7 +19,9 @@ BeforeAll {
         param(
             [string]$Company = 'Tim Kosse',
             [string]$Leaf = 'FileZilla 2.12.1.0',
-            [hashtable]$Files = @{ 'setup.exe' = 'plain installer payload' }
+            # The payload carries an Inno Setup marker so that the silent
+            # switches resolve; an unrecognised engine is a packaging blocker.
+            [hashtable]$Files = @{ 'setup.exe' = 'Inno Setup installer payload' }
         )
 
         $path = Join-Path ([System.IO.Path]::GetTempPath()) ("spkg-{0}" -f [guid]::NewGuid())
@@ -101,7 +103,8 @@ Describe 'Get-SPkgSilentArgument' {
         @{ Marker = 'Inno Setup'; Expected = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' }
         @{ Marker = 'Nullsoft.NSIS.exehead'; Expected = '/S' }
         @{ Marker = 'InstallShield'; Expected = '/s /v"/qn"' }
-        @{ Marker = 'an unknown installer engine'; Expected = '/S' }
+        @{ Marker = 'wixburn'; Expected = '/quiet /norestart' }
+        @{ Marker = 'InstallAware'; Expected = '/s' }
     ) {
         $path = Join-Path ([System.IO.Path]::GetTempPath()) ("spkg-{0}.exe" -f [guid]::NewGuid())
         Set-Content -LiteralPath $path -Value $Marker -NoNewline
@@ -110,6 +113,16 @@ Describe 'Get-SPkgSilentArgument' {
             param($Path)
             Get-SPkgSilentArgument -Path $Path
         } | Should -Be $Expected
+    }
+
+    It 'returns nothing rather than guessing for an unknown engine' {
+        $path = Join-Path ([System.IO.Path]::GetTempPath()) ("spkg-{0}.exe" -f [guid]::NewGuid())
+        Set-Content -LiteralPath $path -Value 'an unknown installer engine' -NoNewline
+
+        InModuleScope SCCMServerPackaging -Parameters @{ Path = $path } {
+            param($Path)
+            Get-SPkgSilentArgument -Path $Path
+        } | Should -BeNullOrEmpty
     }
 }
 
@@ -172,6 +185,46 @@ Describe 'New-SPkgPackageScript' {
         $metadata = Get-SPkgSourceMetadata -SourcePath (New-TestSource -Files @{ 'readme.txt' = 'x' })
         { New-SPkgPackageScript -Metadata $metadata } | Should -Throw '*installer was found*'
     }
+
+    It 'refuses to generate scripts for an installer with no known silent switches' {
+        $metadata = Get-SPkgSourceMetadata -SourcePath (New-TestSource -Files @{ 'setup.exe' = 'mystery engine' })
+        { New-SPkgPackageScript -Metadata $metadata } | Should -Throw '*was not recognised*'
+    }
+
+    It 'accepts silent switches for an installer it cannot identify' {
+        $source = New-TestSource -Files @{ 'setup.exe' = 'mystery engine' }
+        $metadata = Get-SPkgSourceMetadata -SourcePath $source
+
+        New-SPkgPackageScript -Metadata $metadata -SilentArguments '/quiet /norestart' | Out-Null
+
+        Get-Content -LiteralPath (Join-Path $source 'Install.ps1') -Raw |
+            Should -BeLike '*/quiet /norestart*'
+    }
+
+    It 'turns {{SourceRoot}} into the marker the script expands at runtime' {
+        $source = New-TestSource
+        Set-Content -LiteralPath (Join-Path $source 'setup.cfg') -Value 'options' -NoNewline
+
+        New-SPkgPackageScript -Metadata (Get-SPkgSourceMetadata -SourcePath $source) `
+            -SilentArguments '/VERYSILENT /LOADINF="{{SourceRoot}}\setup.cfg"' | Out-Null
+
+        $install = Get-Content -LiteralPath (Join-Path $source 'Install.ps1') -Raw
+        $install | Should -BeLike '*/LOADINF="%SourceRoot%\setup.cfg"*'
+        $install | Should -BeLike "*Replace('%SourceRoot%', `$root)*"
+    }
+
+    It 'uses the install switches for the uninstaller unless told otherwise' {
+        $default = New-TestSource
+        New-SPkgPackageScript -Metadata (Get-SPkgSourceMetadata -SourcePath $default) | Out-Null
+        Get-Content -LiteralPath (Join-Path $default 'Uninstall.ps1') -Raw |
+            Should -BeLike '*/VERYSILENT /SUPPRESSMSGBOXES /NORESTART*'
+
+        $overridden = New-TestSource
+        New-SPkgPackageScript -Metadata (Get-SPkgSourceMetadata -SourcePath $overridden) `
+            -UninstallArguments '/VERYSILENT /NORESTART /LOG' | Out-Null
+        Get-Content -LiteralPath (Join-Path $overridden 'Uninstall.ps1') -Raw |
+            Should -BeLike '*/VERYSILENT /NORESTART /LOG*'
+    }
 }
 
 Describe 'Get-SPkgPackagePlan' {
@@ -187,7 +240,34 @@ Describe 'Get-SPkgPackagePlan' {
         $plan.Programs[0].CommandLine |
             Should -Be 'powershell.exe -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File ".\Install.ps1"'
         $plan.DistributionPointGroupName | Should -Be 'All DPs'
-        $plan.SilentArguments | Should -Be '/S'
+        $plan.SilentArguments | Should -Be '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+        $plan.SilentArgumentSource | Should -Be 'Detected'
+        $plan.InstallerEngine | Should -Be 'Inno Setup'
+        $plan.Blockers | Should -BeNullOrEmpty
+    }
+
+    It 'takes silent switches from the caller and marks them as an override' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-TestSource) -SilentArguments '/VERYSILENT /LOG' -SkipSiteCheck
+
+        $plan.SilentArguments | Should -Be '/VERYSILENT /LOG'
+        $plan.SilentArgumentSource | Should -Be 'Override'
+        $plan.UninstallArguments | Should -Be '/VERYSILENT /LOG'
+    }
+
+    It 'blocks an installer whose silent switches are unknown' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-TestSource -Files @{ 'setup.exe' = 'mystery engine' }) -SkipSiteCheck
+
+        $plan.InstallerEngine | Should -Be 'Unknown'
+        $plan.SilentArguments | Should -BeNullOrEmpty
+        ($plan.Blockers -join '|') | Should -BeLike '*was not recognised*'
+    }
+
+    It 'clears the blocker once the switches are supplied' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-TestSource -Files @{ 'setup.exe' = 'mystery engine' }) `
+            -SilentArguments '/silent' -SkipSiteCheck
+
+        $plan.Blockers | Should -BeNullOrEmpty
+        $plan.SilentArguments | Should -Be '/silent'
     }
 
     It 'lets the caller override the derived metadata' {
@@ -220,10 +300,10 @@ Describe 'Get-SPkgPackagePlan' {
         $plan.Warnings | Should -Contain 'The source path is not a UNC path; the site server will not be able to reach it.'
     }
 
-    It 'warns when no installer is present' {
+    It 'blocks when no installer is present' {
         $plan = Get-SPkgPackagePlan -SourcePath (New-TestSource -Files @{ 'readme.txt' = 'x' }) -SkipSiteCheck
         $plan.Installer | Should -BeNullOrEmpty
-        ($plan.Warnings -join '|') | Should -BeLike '*No .msi or .exe installer was found*'
+        ($plan.Blockers -join '|') | Should -BeLike '*No .msi or .exe installer was found*'
     }
 
     It 'creates no files' {
@@ -231,6 +311,60 @@ Describe 'Get-SPkgPackagePlan' {
         Get-SPkgPackagePlan -SourcePath $source -IncludeUpgrade -SkipSiteCheck | Out-Null
 
         Get-ChildItem -LiteralPath $source -Filter '*.ps1' | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Transforms and MSI properties' {
+    BeforeAll {
+        function New-MsiSource {
+            param([hashtable]$Extra = @{})
+            New-TestSource -Files (@{ 'setup.msi' = 'msi payload' } + $Extra)
+        }
+    }
+
+    It 'points the transform at the package content rather than the packaging machine' {
+        $source = New-MsiSource -Extra @{ 'custom.mst' = 'transform' }
+        $plan = Get-SPkgPackagePlan -SourcePath $source -Transform 'custom.mst' -SkipSiteCheck `
+            -WarningAction SilentlyContinue
+
+        $plan.SilentArguments | Should -BeLike '*TRANSFORMS="%SourceRoot%*custom.mst"*'
+        $plan.Blockers | Should -BeNullOrEmpty
+    }
+
+    It 'appends public properties in a stable order' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-MsiSource) -SkipSiteCheck -WarningAction SilentlyContinue `
+            -MsiProperty @{ 'REBOOT' = 'ReallySuppress'; 'ALLUSERS' = '1' }
+
+        $plan.SilentArguments | Should -Be '/qn /norestart ALLUSERS="1" REBOOT="ReallySuppress"'
+    }
+
+    It 'blocks a property name that is not public' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-MsiSource) -SkipSiteCheck -WarningAction SilentlyContinue `
+            -MsiProperty @{ 'InstallDir' = 'C:\Apps' }
+
+        ($plan.Blockers -join '|') | Should -BeLike '*not a public MSI property*'
+    }
+
+    It 'blocks a transform that is not in the source folder' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-MsiSource) -Transform 'missing.mst' -SkipSiteCheck `
+            -WarningAction SilentlyContinue
+
+        ($plan.Blockers -join '|') | Should -BeLike '*was not found*'
+    }
+
+    It 'blocks a transform against a non-MSI installer' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-TestSource -Files @{ 'setup.exe' = 'Inno Setup' }) `
+            -Transform 'custom.mst' -SkipSiteCheck
+
+        ($plan.Blockers -join '|') | Should -BeLike '*only apply to an MSI*'
+    }
+
+    It 'keeps the transform out of the uninstall command line' {
+        $source = New-MsiSource -Extra @{ 'custom.mst' = 'transform' }
+        $plan = Get-SPkgPackagePlan -SourcePath $source -Transform 'custom.mst' -SkipSiteCheck `
+            -WarningAction SilentlyContinue
+
+        $plan.UninstallArguments | Should -Be '/qn /norestart'
     }
 }
 
@@ -243,6 +377,14 @@ Describe 'Format-SPkgPackagePlan' {
         }
         $text | Should -BeLike '*PKG Tim Kosse FileZilla 2.12.1.0*'
         $text | Should -BeLike '*No deployment to a collection is created.*'
+        $text | Should -BeLike '*Install silently with*'
+    }
+
+    It 'renders the blockers' {
+        $text = Get-SPkgPackagePlan -SourcePath (New-TestSource -Files @{ 'setup.exe' = 'mystery engine' }) -SkipSiteCheck |
+            Format-SPkgPackagePlan
+
+        $text | Should -BeLike '*BLOCKERS*'
     }
 }
 

@@ -70,14 +70,73 @@ New-SPkgPackage -SourcePath '\\192.168.25.214\Package_Source\Applications\Tim Ko
 `Get-SPkgSourceMetadata` (inspect only) and `New-SPkgPackageScript` (generate scripts without
 touching the site) are useful for dry runs; `New-SPkgPackage` also supports `-WhatIf`.
 
+## Silent switches
+
+Every package installs without UI — a program that shows a dialog on a server with nobody logged
+on just runs until SCCM times it out — so the tool refuses to create a package it cannot install
+silently.
+
+MSI packages use `/qn /norestart`. For an EXE the engine is identified from the binary and its
+documented switch used:
+
+| Engine | Switches |
+| --- | --- |
+| Inno Setup | `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` |
+| NSIS | `/S` |
+| InstallShield | `/s /v"/qn"` |
+| WiX Burn | `/quiet /norestart` |
+| InstallAware | `/s` |
+| Advanced Installer EXE | `/exenoui /qn` |
+
+An engine that is not in that list is **not** guessed at. The plan reports it as a blocker, the
+GUI disables **Create Package**, and `New-SPkgPackage` throws until switches are supplied:
+
+```powershell
+New-SPkgPackage -SourcePath '\\srv\Package_Source\Applications\Contoso\Widget 3.1' `
+               -SilentArguments '/quiet /norestart' `
+               -UninstallArguments '/uninstall /quiet'
+```
+
+The GUI has the same thing as an editable **Silent Switches** field, pre-filled with the detected
+value. `-UninstallArguments` defaults to the install switches and only matters for EXE installers,
+since MSIs are removed by product code.
+
+### Response files and other installation options
+
+When the installer takes a file of answers, put that file in the source folder — it becomes part of
+the package content — and point at it with `{{SourceRoot}}`, which the generated script expands to
+wherever the client cached the content:
+
+```powershell
+-SilentArguments '/VERYSILENT /LOADINF="{{SourceRoot}}\setup.inf"'
+```
+
+That works in the GUI's Silent Switches field too. Do not use a plain relative path: it resolves
+against the working directory, which is not the script's folder when anyone runs it by hand.
+
+For an MSI, transforms and public properties have their own parameters, so the paths and quoting
+are built (and checked) for you:
+
+```powershell
+New-SPkgPackage -SourcePath '\\srv\Package_Source\Applications\Contoso\Widget 3.1' `
+               -Transform 'custom.mst' `
+               -MsiProperty @{ ALLUSERS = '1'; REBOOT = 'ReallySuppress' }
+```
+
+The transform has to sit inside the source folder, and property names have to be uppercase — MSI
+only honours public properties from the command line. Anything else is a blocker. Both end up
+appended to the install command line and visible in the preview; the uninstall command line is
+unaffected, since the product is removed by product code.
+
 ## Preview
 
 The GUI shows a read-only preview of the whole package — derived metadata, detected installer and
 silent switches, which scripts would be written or kept, the exact program command lines, and the
 distribution target — and refreshes it whenever the source path, upgrade checkbox or distribution
 point group changes. **Create Package** re-shows the same plan for confirmation before anything is
-created. Warnings appear for a missing installer, a missing version, a non-UNC source path,
-existing scripts that will be reused, and a package name that already exists in the site.
+created. Warnings appear for a missing version, a non-UNC source path, existing scripts that will
+be reused, and a package name that already exists in the site; a missing installer or unknown
+silent switches are reported as blockers instead, which stop creation entirely.
 
 The same plan is available from the console:
 
@@ -99,10 +158,10 @@ Invoke-Pester -Path .\Tests
 ```
 
 `Tests/SCCMServerPackaging.Tests.ps1` covers the parts that do not need a site: metadata derivation,
-installer detection, silent-switch guessing, script generation (including the keep-existing,
-`-Force` and `-WhatIf` behaviour), the package plan and its warnings, and that the manifest exports
-match the module. They build throwaway source folders under the temp directory, so they run on
-Linux and macOS as well as Windows.
+installer detection, silent-switch resolution and overrides, script generation (including the
+keep-existing, `-Force` and `-WhatIf` behaviour), the package plan with its warnings and blockers,
+and that the manifest exports match the module. They build throwaway source folders under the temp
+directory, so they run on Linux and macOS as well as Windows.
 
 CI (`.github/workflows/ci.yml`) runs Pester and PSScriptAnalyzer on `windows-latest` under both
 Windows PowerShell 5.1 and PowerShell 7; analyzer errors fail the build and warnings are printed.
@@ -112,9 +171,9 @@ Everything that talks to the CMSite provider is still only exercisable against a
 
 In the source folder:
 
-- `Install.ps1` – runs the detected installer silently (`/qn /norestart` for MSI, a switch guessed
-  from the installer engine for EXE), logs to `C:\Windows\Logs\ServerPackaging` and returns the installer's
-  exit code so `3010` still reaches SCCM as a soft reboot.
+- `Install.ps1` – runs the installer with the silent switches above, logs to
+  `C:\Windows\Logs\ServerPackaging` and returns the installer's exit code so `3010` still reaches
+  SCCM as a soft reboot.
 - `Uninstall.ps1` – removes the MSI product code, or falls back to the registry uninstall string
   for the matching display name. Exits `0` when nothing is installed.
 - `Upgrade.ps1` (optional) – removes older versions then calls `Install.ps1`; exits `0` when an

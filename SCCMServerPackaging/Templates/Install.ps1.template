@@ -31,12 +31,16 @@ if (-not (Test-Path -LiteralPath $installer)) {
     exit 1
 }
 
+# %SourceRoot% lets a switch point at a response file shipped with the package,
+# wherever the client happens to have cached the content.
+$silentArguments = '{{SilentArguments}}'.Replace('%SourceRoot%', $root)
+
 if ('{{InstallerType}}' -eq 'MSI') {
-    $arguments = @('/i', "`"$installer`"", '{{SilentArguments}}', '/l*v', "`"$logFile.msi.log`"")
+    $arguments = @('/i', "`"$installer`"", $silentArguments, '/l*v', "`"$logFile.msi.log`"")
     $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -Wait -PassThru
 }
 else {
-    $process = Start-Process -FilePath $installer -ArgumentList '{{SilentArguments}}' -Wait -PassThru
+    $process = Start-Process -FilePath $installer -ArgumentList $silentArguments -Wait -PassThru
 }
 
 Write-Log "Install of {{Product}} {{Version}} finished with exit code $($process.ExitCode)."
