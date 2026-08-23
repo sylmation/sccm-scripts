@@ -10,7 +10,7 @@ $script:LogPath = $null
 
 #region Logging
 
-function Write-PCXLog {
+function Write-SPkgLog {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$Message,
@@ -29,7 +29,7 @@ function Write-PCXLog {
     }
 }
 
-function Set-PCXLogPath {
+function Set-SPkgLogPath {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path)
 
@@ -44,7 +44,7 @@ function Set-PCXLogPath {
 
 #region Source inspection
 
-function Get-PCXMsiProperty {
+function Get-SPkgMsiProperty {
     <#
     .SYNOPSIS
         Reads a property out of an MSI database without installing it.
@@ -73,7 +73,7 @@ function Get-PCXMsiProperty {
         return $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
     }
     catch {
-        Write-PCXLog -Message "Unable to read MSI property '$Property' from '$Path': $($_.Exception.Message)" -Level Warning
+        Write-SPkgLog -Message "Unable to read MSI property '$Property' from '$Path': $($_.Exception.Message)" -Level Warning
         return $null
     }
     finally {
@@ -85,7 +85,7 @@ function Get-PCXMsiProperty {
     }
 }
 
-function Get-PCXInstaller {
+function Get-SPkgInstaller {
     <#
     .SYNOPSIS
         Finds the primary installer inside a package source folder.
@@ -107,10 +107,10 @@ function Get-PCXInstaller {
             Path        = $msi.FullName
             FileName    = $msi.Name
             Type        = 'MSI'
-            ProductCode = Get-PCXMsiProperty -Path $msi.FullName -Property 'ProductCode'
-            ProductName = Get-PCXMsiProperty -Path $msi.FullName -Property 'ProductName'
-            Version     = Get-PCXMsiProperty -Path $msi.FullName -Property 'ProductVersion'
-            Publisher   = Get-PCXMsiProperty -Path $msi.FullName -Property 'Manufacturer'
+            ProductCode = Get-SPkgMsiProperty -Path $msi.FullName -Property 'ProductCode'
+            ProductName = Get-SPkgMsiProperty -Path $msi.FullName -Property 'ProductName'
+            Version     = Get-SPkgMsiProperty -Path $msi.FullName -Property 'ProductVersion'
+            Publisher   = Get-SPkgMsiProperty -Path $msi.FullName -Property 'Manufacturer'
         }
     }
 
@@ -127,7 +127,7 @@ function Get-PCXInstaller {
     }
 }
 
-function Get-PCXSourceMetadata {
+function Get-SPkgSourceMetadata {
     <#
     .SYNOPSIS
         Derives package metadata from a package source path.
@@ -137,7 +137,7 @@ function Get-PCXSourceMetadata {
         so company, product and version are read from the folder names first and
         only fall back to installer metadata when the convention is not followed.
     .EXAMPLE
-        Get-PCXSourceMetadata -SourcePath '\\srv\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0'
+        Get-SPkgSourceMetadata -SourcePath '\\srv\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0'
     #>
     [CmdletBinding()]
     param(
@@ -159,7 +159,7 @@ function Get-PCXSourceMetadata {
         $version = $Matches['version']
     }
 
-    $installer = Get-PCXInstaller -SourcePath $SourcePath
+    $installer = Get-SPkgInstaller -SourcePath $SourcePath
     if ($installer) {
         if (-not $version -and $installer.Version) { $version = $installer.Version }
         if (-not $product -and $installer.ProductName) { $product = $installer.ProductName }
@@ -183,7 +183,7 @@ function Get-PCXSourceMetadata {
 
 #region Script generation
 
-function Get-PCXSilentArgument {
+function Get-SPkgSilentArgument {
     <#
     .SYNOPSIS
         Best-effort silent switch for a non-MSI installer.
@@ -200,14 +200,14 @@ function Get-PCXSilentArgument {
     return '/S'
 }
 
-function New-PCXPackageScript {
+function New-SPkgPackageScript {
     <#
     .SYNOPSIS
         Writes Install.ps1, Uninstall.ps1 and (optionally) Upgrade.ps1 into the source folder.
     .DESCRIPTION
         The generated scripts are what the SCCM program command lines call, so
         they are self-contained: they resolve their own folder, log to
-        C:\Windows\Logs\PCXLab and return the installer exit code untouched so
+        C:\Windows\Logs\ServerPackaging and return the installer exit code untouched so
         that 3010 still surfaces as a soft reboot in SCCM.
     #>
     [CmdletBinding(SupportsShouldProcess)]
@@ -223,7 +223,7 @@ function New-PCXPackageScript {
     }
 
     $relativePath = $installer.Path.Substring($Metadata.SourcePath.TrimEnd('\').Length).TrimStart('\')
-    $silentArguments = if ($installer.Type -eq 'MSI') { '/qn /norestart' } else { Get-PCXSilentArgument -Path $installer.Path }
+    $silentArguments = if ($installer.Type -eq 'MSI') { '/qn /norestart' } else { Get-SPkgSilentArgument -Path $installer.Path }
 
     $tokens = @{
         '{{PackageName}}'     = $Metadata.PackageName
@@ -248,7 +248,7 @@ function New-PCXPackageScript {
     foreach ($name in $templates.Keys) {
         $destination = Join-Path $Metadata.SourcePath $name
         if ((Test-Path -LiteralPath $destination) -and -not $Force) {
-            Write-PCXLog -Message "Keeping the existing '$destination'. Use -Force to overwrite." -Level Warning
+            Write-SPkgLog -Message "Keeping the existing '$destination'. Use -Force to overwrite." -Level Warning
             $destination
             continue
         }
@@ -260,7 +260,7 @@ function New-PCXPackageScript {
 
         if ($PSCmdlet.ShouldProcess($destination, 'Write package script')) {
             Set-Content -LiteralPath $destination -Value $content -Encoding UTF8
-            Write-PCXLog -Message "Wrote $destination"
+            Write-SPkgLog -Message "Wrote $destination"
         }
         $destination
     }
@@ -270,7 +270,7 @@ function New-PCXPackageScript {
 
 #region ConfigMgr
 
-function Connect-PCXConfigMgr {
+function Connect-SPkgConfigMgr {
     <#
     .SYNOPSIS
         Imports the ConfigurationManager module and switches to the site drive.
@@ -294,7 +294,7 @@ function Connect-PCXConfigMgr {
             Import-Module $modulePath -ErrorAction Stop
         }
         catch {
-            Write-PCXLog -Message "Retrying the ConfigurationManager import with -SkipEditionCheck: $($_.Exception.Message)" -Level Warning
+            Write-SPkgLog -Message "Retrying the ConfigurationManager import with -SkipEditionCheck: $($_.Exception.Message)" -Level Warning
             Import-Module $modulePath -SkipEditionCheck -ErrorAction Stop
         }
     }
@@ -314,17 +314,17 @@ function Connect-PCXConfigMgr {
     $SiteCode
 }
 
-function Get-PCXDistributionPointGroup {
+function Get-SPkgDistributionPointGroup {
     [CmdletBinding()]
     param([string]$SiteCode)
 
     $location = Get-Location
     try {
-        Connect-PCXConfigMgr -SiteCode $SiteCode | Out-Null
+        Connect-SPkgConfigMgr -SiteCode $SiteCode | Out-Null
         Get-CMDistributionPointGroup | Select-Object -ExpandProperty Name | Sort-Object
     }
     catch {
-        Write-PCXLog -Message "Unable to enumerate distribution point groups: $($_.Exception.Message)" -Level Warning
+        Write-SPkgLog -Message "Unable to enumerate distribution point groups: $($_.Exception.Message)" -Level Warning
         @()
     }
     finally {
@@ -332,7 +332,7 @@ function Get-PCXDistributionPointGroup {
     }
 }
 
-function New-PCXPackage {
+function New-SPkgPackage {
     <#
     .SYNOPSIS
         Creates an SCCM package (packaging mode) with install/uninstall/upgrade programs.
@@ -341,7 +341,7 @@ function New-PCXPackage {
         package and one standard program per script, then distributes the
         content to the requested distribution point group.
     .EXAMPLE
-        New-PCXPackage -SourcePath '\\srv\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0' `
+        New-SPkgPackage -SourcePath '\\srv\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0' `
                        -DistributionPointGroupName 'All Mangalore DPs' -IncludeUpgrade
     #>
     [CmdletBinding(SupportsShouldProcess)]
@@ -358,19 +358,19 @@ function New-PCXPackage {
         [ValidateNotNullOrEmpty()][string]$ClientShell = 'powershell.exe'
     )
 
-    $metadata = Get-PCXSourceMetadata -SourcePath $SourcePath
+    $metadata = Get-SPkgSourceMetadata -SourcePath $SourcePath
     if ($PackageName) { $metadata.PackageName = $PackageName }
     if ($Company) { $metadata.Company = $Company }
     if ($Product) { $metadata.Product = $Product }
     if ($Version) { $metadata.Version = $Version }
 
-    Set-PCXLogPath -Path (Join-Path $env:TEMP ('PCXLab-{0}.log' -f (Get-Date -Format 'yyyyMMdd')))
+    Set-SPkgLogPath -Path (Join-Path $env:TEMP ('SCCMServerPackaging-{0}.log' -f (Get-Date -Format 'yyyyMMdd')))
 
-    $scripts = New-PCXPackageScript -Metadata $metadata -IncludeUpgrade:$IncludeUpgrade -Force:$Force
+    $scripts = New-SPkgPackageScript -Metadata $metadata -IncludeUpgrade:$IncludeUpgrade -Force:$Force
 
     $location = Get-Location
     try {
-        Connect-PCXConfigMgr -SiteCode $SiteCode | Out-Null
+        Connect-SPkgConfigMgr -SiteCode $SiteCode | Out-Null
 
         if (Get-CMPackage -Name $metadata.PackageName -Fast -ErrorAction SilentlyContinue) {
             throw "A package named '$($metadata.PackageName)' already exists."
@@ -382,9 +382,9 @@ function New-PCXPackage {
             -Manufacturer $metadata.Company `
             -Version $metadata.Version `
             -Path $metadata.SourcePath `
-            -Description "Created by PCXLab SCCM Package Tool on $(Get-Date -Format 'u')"
+            -Description "Created by Server Packaging Tool on $(Get-Date -Format 'u')"
 
-        Write-PCXLog -Message "Created package $($package.PackageID) - $($metadata.PackageName)"
+        Write-SPkgLog -Message "Created package $($package.PackageID) - $($metadata.PackageName)"
 
         foreach ($script in $scripts) {
             $scriptName = Split-Path -Path $script -Leaf
@@ -396,13 +396,13 @@ function New-PCXPackage {
                 -ProgramRunType WhetherOrNotUserIsLoggedOn `
                 -RunMode RunWithAdministrativeRights `
                 -DriveMode RunWithUnc | Out-Null
-            Write-PCXLog -Message "Created program '$action' for $($package.PackageID)"
+            Write-SPkgLog -Message "Created program '$action' for $($package.PackageID)"
         }
 
         if ($DistributionPointGroupName) {
             Start-CMContentDistribution -PackageId $package.PackageID `
                 -DistributionPointGroupName $DistributionPointGroupName
-            Write-PCXLog -Message "Distributed $($package.PackageID) to '$DistributionPointGroupName'"
+            Write-SPkgLog -Message "Distributed $($package.PackageID) to '$DistributionPointGroupName'"
         }
 
         [pscustomobject]@{
@@ -421,10 +421,10 @@ function New-PCXPackage {
 
 #region GUI
 
-function Show-PCXPackageTool {
+function Show-SPkgPackageTool {
     <#
     .SYNOPSIS
-        Shows the PCXLab SCCM Package Tool window.
+        Shows the Server Packaging Tool window.
     .DESCRIPTION
         The operator picks (or types) the package source path; company, product,
         version and package name are populated from it and stay editable.
@@ -437,13 +437,13 @@ function Show-PCXPackageTool {
     param([string]$SiteCode)
 
     if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA) {
-        Write-PCXLog -Message 'Current runspace is MTA; showing the window on a dedicated STA thread.'
-        Show-PCXPackageToolSta -SiteCode $SiteCode
+        Write-SPkgLog -Message 'Current runspace is MTA; showing the window on a dedicated STA thread.'
+        Show-SPkgPackageToolSta -SiteCode $SiteCode
         return
     }
 
     $form = New-Object System.Windows.Forms.Form -Property @{
-        Text            = 'PCXLab SCCM Package Tool'
+        Text            = 'Server Packaging Tool'
         ClientSize      = New-Object System.Drawing.Size(460, 470)
         StartPosition   = 'CenterScreen'
         FormBorderStyle = 'FixedDialog'
@@ -514,7 +514,7 @@ function Show-PCXPackageTool {
         $sourcePath = $controls['Source Path'].Text.Trim()
         if (-not $sourcePath) { return }
         try {
-            $metadata = Get-PCXSourceMetadata -SourcePath $sourcePath
+            $metadata = Get-SPkgSourceMetadata -SourcePath $sourcePath
             $controls['Package Name'].Text = $metadata.PackageName
             $controls['Company'].Text = $metadata.Company
             $controls['Product'].Text = $metadata.Product
@@ -546,7 +546,7 @@ function Show-PCXPackageTool {
             $status.Text = 'Creating package...'
             $form.Refresh()
             try {
-                $result = New-PCXPackage -SourcePath $controls['Source Path'].Text.Trim() `
+                $result = New-SPkgPackage -SourcePath $controls['Source Path'].Text.Trim() `
                     -PackageName $controls['Package Name'].Text.Trim() `
                     -Company $controls['Company'].Text.Trim() `
                     -Product $controls['Product'].Text.Trim() `
@@ -562,7 +562,7 @@ function Show-PCXPackageTool {
             }
         })
 
-    foreach ($group in Get-PCXDistributionPointGroup -SiteCode $SiteCode) {
+    foreach ($group in Get-SPkgDistributionPointGroup -SiteCode $SiteCode) {
         $groupBox.Items.Add($group) | Out-Null
     }
     if ($groupBox.Items.Count -gt 0) { $groupBox.SelectedIndex = 0 }
@@ -571,10 +571,10 @@ function Show-PCXPackageTool {
     $form.Dispose()
 }
 
-function Show-PCXPackageToolSta {
+function Show-SPkgPackageToolSta {
     <#
     .SYNOPSIS
-        Runs Show-PCXPackageTool in an STA runspace.
+        Runs Show-SPkgPackageTool in an STA runspace.
     #>
     [CmdletBinding()]
     param([string]$SiteCode)
@@ -589,13 +589,13 @@ function Show-PCXPackageToolSta {
     [void]$shell.AddScript({
             param($ModulePath, $SiteCode)
             Import-Module $ModulePath -Force
-            Show-PCXPackageTool -SiteCode $SiteCode
-        }).AddArgument((Join-Path $script:ModuleRoot 'PCXLab.SCCMPackaging.psd1')).AddArgument($SiteCode)
+            Show-SPkgPackageTool -SiteCode $SiteCode
+        }).AddArgument((Join-Path $script:ModuleRoot 'SCCMServerPackaging.psd1')).AddArgument($SiteCode)
 
     try {
         $shell.Invoke()
         foreach ($record in $shell.Streams.Error) {
-            Write-PCXLog -Message $record.ToString() -Level Warning
+            Write-SPkgLog -Message $record.ToString() -Level Warning
         }
     }
     finally {
@@ -606,6 +606,6 @@ function Show-PCXPackageToolSta {
 
 #endregion
 
-Export-ModuleMember -Function Show-PCXPackageTool, New-PCXPackage, New-PCXPackageScript,
-Get-PCXSourceMetadata, Get-PCXInstaller, Get-PCXDistributionPointGroup, Connect-PCXConfigMgr,
-Set-PCXLogPath
+Export-ModuleMember -Function Show-SPkgPackageTool, New-SPkgPackage, New-SPkgPackageScript,
+Get-SPkgSourceMetadata, Get-SPkgInstaller, Get-SPkgDistributionPointGroup, Connect-SPkgConfigMgr,
+Set-SPkgLogPath
