@@ -10,6 +10,8 @@ software source folder, complete with generated install, uninstall and upgrade s
 | `Start-PackageTool.ps1` | Launcher that imports the module and opens the GUI. |
 | `SCCMServerPackaging/SCCMServerPackaging.psm1` | The module: source inspection, script generation, ConfigMgr package creation, WinForms GUI. |
 | `SCCMServerPackaging/Templates/` | Templates for the generated `Install.ps1`, `Uninstall.ps1` and `Upgrade.ps1`. |
+| `Tests/` | Pester tests for everything that does not need a ConfigMgr site. |
+| `CHANGELOG.md` | Notable changes per version. |
 
 ## Requirements
 
