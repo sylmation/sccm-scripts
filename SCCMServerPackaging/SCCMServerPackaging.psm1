@@ -776,12 +776,18 @@ function Show-SPkgPackageTool {
             }
         })
     $controls['Source Path'].Add_Leave($populate)
+    foreach ($field in 'Package Name', 'Company', 'Product', 'Version') {
+        $controls[$field].Add_Leave($refreshPreview)
+    }
     $preview.Add_Click($refreshPreview)
     $upgradeCheck.Add_CheckedChanged($refreshPreview)
     $groupBox.Add_SelectedIndexChanged($refreshPreview)
+    $groupBox.Add_Leave($refreshPreview)
 
     $create.Add_Click({
-            if (-not $currentPlan.Value) { & $refreshPreview }
+            # Rebuilt unconditionally so the confirmed plan reflects the current
+            # field values rather than the last previewed ones.
+            & $refreshPreview
             if (-not $currentPlan.Value) { return }
 
             $confirmation = [System.Windows.Forms.MessageBox]::Show(
