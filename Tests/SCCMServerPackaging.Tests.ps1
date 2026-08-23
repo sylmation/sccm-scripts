@@ -201,6 +201,18 @@ Describe 'New-SPkgPackageScript' {
             Should -BeLike '*/quiet /norestart*'
     }
 
+    It 'turns {{SourceRoot}} into the marker the script expands at runtime' {
+        $source = New-TestSource
+        Set-Content -LiteralPath (Join-Path $source 'setup.cfg') -Value 'options' -NoNewline
+
+        New-SPkgPackageScript -Metadata (Get-SPkgSourceMetadata -SourcePath $source) `
+            -SilentArguments '/VERYSILENT /LOADINF="{{SourceRoot}}\setup.cfg"' | Out-Null
+
+        $install = Get-Content -LiteralPath (Join-Path $source 'Install.ps1') -Raw
+        $install | Should -BeLike '*/LOADINF="%SourceRoot%\setup.cfg"*'
+        $install | Should -BeLike "*Replace('%SourceRoot%', `$root)*"
+    }
+
     It 'uses the install switches for the uninstaller unless told otherwise' {
         $default = New-TestSource
         New-SPkgPackageScript -Metadata (Get-SPkgSourceMetadata -SourcePath $default) | Out-Null
@@ -299,6 +311,60 @@ Describe 'Get-SPkgPackagePlan' {
         Get-SPkgPackagePlan -SourcePath $source -IncludeUpgrade -SkipSiteCheck | Out-Null
 
         Get-ChildItem -LiteralPath $source -Filter '*.ps1' | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Transforms and MSI properties' {
+    BeforeAll {
+        function New-MsiSource {
+            param([hashtable]$Extra = @{})
+            New-TestSource -Files (@{ 'setup.msi' = 'msi payload' } + $Extra)
+        }
+    }
+
+    It 'points the transform at the package content rather than the packaging machine' {
+        $source = New-MsiSource -Extra @{ 'custom.mst' = 'transform' }
+        $plan = Get-SPkgPackagePlan -SourcePath $source -Transform 'custom.mst' -SkipSiteCheck `
+            -WarningAction SilentlyContinue
+
+        $plan.SilentArguments | Should -BeLike '*TRANSFORMS="%SourceRoot%*custom.mst"*'
+        $plan.Blockers | Should -BeNullOrEmpty
+    }
+
+    It 'appends public properties in a stable order' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-MsiSource) -SkipSiteCheck -WarningAction SilentlyContinue `
+            -MsiProperty @{ 'REBOOT' = 'ReallySuppress'; 'ALLUSERS' = '1' }
+
+        $plan.SilentArguments | Should -Be '/qn /norestart ALLUSERS="1" REBOOT="ReallySuppress"'
+    }
+
+    It 'blocks a property name that is not public' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-MsiSource) -SkipSiteCheck -WarningAction SilentlyContinue `
+            -MsiProperty @{ 'InstallDir' = 'C:\Apps' }
+
+        ($plan.Blockers -join '|') | Should -BeLike '*not a public MSI property*'
+    }
+
+    It 'blocks a transform that is not in the source folder' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-MsiSource) -Transform 'missing.mst' -SkipSiteCheck `
+            -WarningAction SilentlyContinue
+
+        ($plan.Blockers -join '|') | Should -BeLike '*was not found*'
+    }
+
+    It 'blocks a transform against a non-MSI installer' {
+        $plan = Get-SPkgPackagePlan -SourcePath (New-TestSource -Files @{ 'setup.exe' = 'Inno Setup' }) `
+            -Transform 'custom.mst' -SkipSiteCheck
+
+        ($plan.Blockers -join '|') | Should -BeLike '*only apply to an MSI*'
+    }
+
+    It 'keeps the transform out of the uninstall command line' {
+        $source = New-MsiSource -Extra @{ 'custom.mst' = 'transform' }
+        $plan = Get-SPkgPackagePlan -SourcePath $source -Transform 'custom.mst' -SkipSiteCheck `
+            -WarningAction SilentlyContinue
+
+        $plan.UninstallArguments | Should -Be '/qn /norestart'
     }
 }
 

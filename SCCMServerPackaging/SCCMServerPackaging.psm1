@@ -281,6 +281,119 @@ function Resolve-SPkgSilentArgument {
     }
 }
 
+function Resolve-SPkgSourceRelativePath {
+    <#
+    .SYNOPSIS
+        Rewrites a path inside the source folder as %SourceRoot%\..., or $null when it is missing.
+    .DESCRIPTION
+        A response file or transform travels with the package content, so the
+        generated script has to find it wherever the client cached that content
+        rather than at the path it had on the packaging machine.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    $candidate = if ([System.IO.Path]::IsPathRooted($Path)) { $Path } else { Join-Path $SourcePath $Path }
+    if (-not (Test-Path -LiteralPath $candidate)) { return $null }
+
+    $full = (Resolve-Path -LiteralPath $candidate).Path
+    $root = $SourcePath.TrimEnd('\', '/')
+    if ($full.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return '%SourceRoot%' + $full.Substring($root.Length)
+    }
+    $full
+}
+
+function Resolve-SPkgInstallArgument {
+    <#
+    .SYNOPSIS
+        Builds the install and uninstall command lines, and the reasons they cannot be built.
+    .DESCRIPTION
+        Shared by the plan and by script generation so that the preview shows the
+        arguments that actually end up in the generated scripts, transforms and
+        MSI properties included.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [pscustomobject]$Installer,
+        [string]$SilentArguments,
+        [string]$UninstallArguments,
+        [string]$Transform,
+        [hashtable]$MsiProperty
+    )
+
+    $blockers = [System.Collections.Generic.List[string]]::new()
+    $silent = Resolve-SPkgSilentArgument -Installer $Installer -SilentArguments $SilentArguments
+    $arguments = ConvertTo-SPkgSourceRootToken -Arguments $silent.Arguments
+
+    if ($Installer -and -not $arguments) {
+        $blockers.Add("The installer engine behind '$($Installer.FileName)' was not recognised, so the " +
+            'silent switches have to be supplied before this can be packaged.')
+    }
+
+    if ($Transform -or $MsiProperty) {
+        if ($Installer -and $Installer.Type -ne 'MSI') {
+            $blockers.Add('Transforms and MSI properties only apply to an MSI; pass the equivalent ' +
+                'switches for this installer through -SilentArguments instead.')
+        }
+        else {
+            $extras = [System.Collections.Generic.List[string]]::new()
+            if ($Transform) {
+                $resolved = Resolve-SPkgSourceRelativePath -SourcePath $SourcePath -Path $Transform
+                if ($resolved) {
+                    $extras.Add("TRANSFORMS=`"$resolved`"")
+                }
+                else {
+                    $blockers.Add("The transform '$Transform' was not found; it has to sit inside the " +
+                        'source folder so that it travels with the package content.')
+                }
+            }
+            foreach ($name in @(if ($MsiProperty) { $MsiProperty.Keys | Sort-Object })) {
+                # Only public properties survive the command line, and those are uppercase.
+                if ($name -cnotmatch '^[A-Z][A-Z0-9_.]*$') {
+                    $blockers.Add("'$name' is not a public MSI property name; those are uppercase.")
+                    continue
+                }
+                $extras.Add("$name=`"$($MsiProperty[$name])`"")
+            }
+            if ($extras) { $arguments = "$arguments $($extras -join ' ')".Trim() }
+        }
+    }
+
+    $uninstall = if ($UninstallArguments) {
+        ConvertTo-SPkgSourceRootToken -Arguments $UninstallArguments
+    }
+    else {
+        ConvertTo-SPkgSourceRootToken -Arguments $silent.Arguments
+    }
+
+    [pscustomobject]@{
+        Arguments          = $arguments
+        UninstallArguments = $uninstall
+        Engine             = $silent.Engine
+        Source             = $silent.Source
+        Blockers           = @($blockers)
+    }
+}
+
+function ConvertTo-SPkgSourceRootToken {
+    <#
+    .SYNOPSIS
+        Normalises the operator facing {{SourceRoot}} to the %SourceRoot% the scripts expand.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([string]$Arguments)
+
+    if (-not $Arguments) { return $null }
+    $Arguments.Replace('{{SourceRoot}}', '%SourceRoot%')
+}
+
 function New-SPkgPackageScript {
     <#
     .SYNOPSIS
@@ -296,6 +409,8 @@ function New-SPkgPackageScript {
         [Parameter(Mandatory)][pscustomobject]$Metadata,
         [string]$SilentArguments,
         [string]$UninstallArguments,
+        [string]$Transform,
+        [hashtable]$MsiProperty,
         [switch]$IncludeUpgrade,
         [switch]$Force
     )
@@ -306,13 +421,12 @@ function New-SPkgPackageScript {
     }
 
     $relativePath = $installer.Path.Substring($Metadata.SourcePath.TrimEnd('\').Length).TrimStart('\')
-    $silent = Resolve-SPkgSilentArgument -Installer $installer -SilentArguments $SilentArguments
-    if (-not $silent.Arguments) {
-        throw ("The installer engine behind '$($installer.FileName)' was not recognised, so no silent " +
-            'switches are known. Pass -SilentArguments with the vendor documented switches; these ' +
-            'packages must install without any UI.')
+    $resolved = Resolve-SPkgInstallArgument -SourcePath $Metadata.SourcePath -Installer $installer `
+        -SilentArguments $SilentArguments -UninstallArguments $UninstallArguments `
+        -Transform $Transform -MsiProperty $MsiProperty
+    if ($resolved.Blockers) {
+        throw "These scripts cannot be generated: $($resolved.Blockers -join ' ')"
     }
-    if (-not $UninstallArguments) { $UninstallArguments = $silent.Arguments }
 
     $tokens = @{
         '{{PackageName}}'        = $Metadata.PackageName
@@ -322,8 +436,9 @@ function New-SPkgPackageScript {
         '{{InstallerType}}'      = $installer.Type
         '{{InstallerFile}}'      = $relativePath
         '{{ProductCode}}'        = [string]$installer.ProductCode
-        '{{SilentArguments}}'    = $silent.Arguments
-        '{{UninstallArguments}}' = $UninstallArguments
+        # The scripts hold the arguments in single quoted literals.
+        '{{SilentArguments}}'    = $resolved.Arguments.Replace("'", "''")
+        '{{UninstallArguments}}' = $resolved.UninstallArguments.Replace("'", "''")
         '{{GeneratedOn}}'        = (Get-Date -Format 'u')
     }
 
@@ -383,6 +498,8 @@ function Get-SPkgPackagePlan {
         [string]$DistributionPointGroupName,
         [string]$SilentArguments,
         [string]$UninstallArguments,
+        [string]$Transform,
+        [hashtable]$MsiProperty,
         [switch]$IncludeUpgrade,
         [switch]$Force,
         [string]$SiteCode,
@@ -411,12 +528,10 @@ function Get-SPkgPackagePlan {
         $warnings.Add('The source path is not a UNC path; the site server will not be able to reach it.')
     }
 
-    $silent = Resolve-SPkgSilentArgument -Installer $installer -SilentArguments $SilentArguments
-    if ($installer -and -not $silent.Arguments) {
-        $blockers.Add("The installer engine behind '$($installer.FileName)' was not recognised, so the " +
-            'silent switches have to be supplied before this can be packaged.')
-    }
-    $resolvedUninstallArguments = if ($UninstallArguments) { $UninstallArguments } else { $silent.Arguments }
+    $silent = Resolve-SPkgInstallArgument -SourcePath $metadata.SourcePath -Installer $installer `
+        -SilentArguments $SilentArguments -UninstallArguments $UninstallArguments `
+        -Transform $Transform -MsiProperty $MsiProperty
+    foreach ($blocker in $silent.Blockers) { $blockers.Add($blocker) }
 
     $scriptNames = [System.Collections.Generic.List[string]]::new()
     $scriptNames.Add('Install.ps1')
@@ -474,7 +589,7 @@ function Get-SPkgPackagePlan {
         InstallerEngine            = $silent.Engine
         SilentArguments            = $silent.Arguments
         SilentArgumentSource       = $silent.Source
-        UninstallArguments         = $resolvedUninstallArguments
+        UninstallArguments         = $silent.UninstallArguments
         Scripts                    = @($scripts)
         Programs                   = @($programs)
         DistributionPointGroupName = $DistributionPointGroupName
@@ -636,15 +751,20 @@ function New-SPkgPackage {
         [string]$DistributionPointGroupName,
         [string]$SilentArguments,
         [string]$UninstallArguments,
+        [string]$Transform,
+        [hashtable]$MsiProperty,
         [switch]$IncludeUpgrade,
         [switch]$Force,
         [string]$SiteCode,
         [ValidateNotNullOrEmpty()][string]$ClientShell = 'powershell.exe'
     )
 
+    # The plan has already folded any transform and MSI properties into its
+    # arguments, so the script generation below takes those and not the raw ones.
     $plan = Get-SPkgPackagePlan -SourcePath $SourcePath -PackageName $PackageName -Company $Company `
         -Product $Product -Version $Version -DistributionPointGroupName $DistributionPointGroupName `
         -SilentArguments $SilentArguments -UninstallArguments $UninstallArguments `
+        -Transform $Transform -MsiProperty $MsiProperty `
         -IncludeUpgrade:$IncludeUpgrade -Force:$Force -ClientShell $ClientShell -SkipSiteCheck
     $metadata = $plan.Metadata
 

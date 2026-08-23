@@ -13,6 +13,11 @@ All notable changes to this project are documented here. The format follows
   detected value. The plan reports whether the switches were detected or overridden.
 - Recognition of WiX Burn, InstallAware and Advanced Installer EXE wrappers on top of Inno Setup,
   NSIS and InstallShield.
+- `{{SourceRoot}}` inside the switches, expanded by the generated scripts to their own folder, so a
+  response or answer file shipped with the package is found wherever the client cached the content.
+- `-Transform` and `-MsiProperty` for MSI packages, which build a checked `TRANSFORMS="..."` and
+  `PROPERTY="value"` command line: the transform must live in the source folder and property names
+  must be uppercase, or the plan blocks.
 - Plan blockers, separate from warnings: reasons creation is refused outright. The GUI disables
   **Create Package** while any are present and `New-SPkgPackage` throws.
 

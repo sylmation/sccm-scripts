@@ -12,6 +12,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$root = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $logDirectory = Join-Path $env:WINDIR 'Logs\ServerPackaging'
 if (-not (Test-Path -LiteralPath $logDirectory)) {
     New-Item -Path $logDirectory -ItemType Directory -Force | Out-Null
@@ -38,6 +39,9 @@ function Get-InstalledProduct {
 }
 
 $productCode = '{{ProductCode}}'
+# %SourceRoot% lets a switch point at a file shipped with the package, wherever
+# the client happens to have cached the content.
+$uninstallArguments = '{{UninstallArguments}}'.Replace('%SourceRoot%', $root)
 $exitCode = 0
 
 if ($productCode) {
@@ -74,7 +78,7 @@ else {
                 $file = $parts[0]
                 $existingArguments = if ($parts.Count -gt 1) { $parts[1] } else { '' }
             }
-            $silent = if ($existingArguments -match '/S|/silent|/qn') { $existingArguments } else { "$existingArguments {{UninstallArguments}}".Trim() }
+            $silent = if ($existingArguments -match '/S|/silent|/qn') { $existingArguments } else { "$existingArguments $uninstallArguments".Trim() }
             $process = Start-Process -FilePath $file -ArgumentList $silent -Wait -PassThru
         }
         if ($process.ExitCode -ne 0) { $exitCode = $process.ExitCode }

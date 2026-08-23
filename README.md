@@ -101,6 +101,33 @@ The GUI has the same thing as an editable **Silent Switches** field, pre-filled 
 value. `-UninstallArguments` defaults to the install switches and only matters for EXE installers,
 since MSIs are removed by product code.
 
+### Response files and other installation options
+
+When the installer takes a file of answers, put that file in the source folder — it becomes part of
+the package content — and point at it with `{{SourceRoot}}`, which the generated script expands to
+wherever the client cached the content:
+
+```powershell
+-SilentArguments '/VERYSILENT /LOADINF="{{SourceRoot}}\setup.inf"'
+```
+
+That works in the GUI's Silent Switches field too. Do not use a plain relative path: it resolves
+against the working directory, which is not the script's folder when anyone runs it by hand.
+
+For an MSI, transforms and public properties have their own parameters, so the paths and quoting
+are built (and checked) for you:
+
+```powershell
+New-SPkgPackage -SourcePath '\\srv\Package_Source\Applications\Contoso\Widget 3.1' `
+               -Transform 'custom.mst' `
+               -MsiProperty @{ ALLUSERS = '1'; REBOOT = 'ReallySuppress' }
+```
+
+The transform has to sit inside the source folder, and property names have to be uppercase — MSI
+only honours public properties from the command line. Anything else is a blocker. Both end up
+appended to the install command line and visible in the preview; the uninstall command line is
+unaffected, since the product is removed by product code.
+
 ## Preview
 
 The GUI shows a read-only preview of the whole package — derived metadata, detected installer and
