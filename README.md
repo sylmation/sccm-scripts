@@ -8,8 +8,8 @@ software source folder, complete with generated install, uninstall and upgrade s
 | Path | Purpose |
 | --- | --- |
 | `Start-PackageTool.ps1` | Launcher that imports the module and opens the GUI. |
-| `PCXLab.SCCMPackaging/PCXLab.SCCMPackaging.psm1` | The module: source inspection, script generation, ConfigMgr package creation, WinForms GUI. |
-| `PCXLab.SCCMPackaging/Templates/` | Templates for the generated `Install.ps1`, `Uninstall.ps1` and `Upgrade.ps1`. |
+| `SCCMServerPackaging/SCCMServerPackaging.psm1` | The module: source inspection, script generation, ConfigMgr package creation, WinForms GUI. |
+| `SCCMServerPackaging/Templates/` | Templates for the generated `Install.ps1`, `Uninstall.ps1` and `Upgrade.ps1`. |
 
 ## Requirements
 
@@ -33,7 +33,7 @@ differences are handled by the module:
   retries with `-SkipEditionCheck`.
 
 The program command lines that SCCM runs on clients still use `powershell.exe`, because PowerShell
-7 is not present on a stock Windows client. Pass `-ClientShell pwsh.exe` to `New-PCXPackage` if
+7 is not present on a stock Windows client. Pass `-ClientShell pwsh.exe` to `New-SPkgPackage` if
 your clients do have it.
 
 ## Usage
@@ -58,22 +58,22 @@ version resource of an EXE).
 Everything the GUI does is also available without it:
 
 ```powershell
-Import-Module .\PCXLab.SCCMPackaging\PCXLab.SCCMPackaging.psd1
+Import-Module .\SCCMServerPackaging\SCCMServerPackaging.psd1
 
-New-PCXPackage -SourcePath '\\192.168.25.214\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0' `
+New-SPkgPackage -SourcePath '\\192.168.25.214\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0' `
                -DistributionPointGroupName 'All Mangalore DPs' `
                -IncludeUpgrade
 ```
 
-`Get-PCXSourceMetadata` (inspect only) and `New-PCXPackageScript` (generate scripts without
-touching the site) are useful for dry runs; `New-PCXPackage` also supports `-WhatIf`.
+`Get-SPkgSourceMetadata` (inspect only) and `New-SPkgPackageScript` (generate scripts without
+touching the site) are useful for dry runs; `New-SPkgPackage` also supports `-WhatIf`.
 
 ## What gets created
 
 In the source folder:
 
 - `Install.ps1` – runs the detected installer silently (`/qn /norestart` for MSI, a switch guessed
-  from the installer engine for EXE), logs to `C:\Windows\Logs\PCXLab` and returns the installer's
+  from the installer engine for EXE), logs to `C:\Windows\Logs\ServerPackaging` and returns the installer's
   exit code so `3010` still reaches SCCM as a soft reboot.
 - `Uninstall.ps1` – removes the MSI product code, or falls back to the registry uninstall string
   for the matching display name. Exits `0` when nothing is installed.

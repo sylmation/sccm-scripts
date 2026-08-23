@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Launches the PCXLab SCCM Package Tool.
+    Launches the Server Packaging Tool.
 .EXAMPLE
     .\Start-PackageTool.ps1
 .EXAMPLE
@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param([string]$SiteCode)
 
-$modulePath = Join-Path $PSScriptRoot 'PCXLab.SCCMPackaging\PCXLab.SCCMPackaging.psd1'
+$modulePath = Join-Path $PSScriptRoot 'SCCMServerPackaging\SCCMServerPackaging.psd1'
 Import-Module $modulePath -Force -ErrorAction Stop
 
-Show-PCXPackageTool -SiteCode $SiteCode
+Show-SPkgPackageTool -SiteCode $SiteCode
