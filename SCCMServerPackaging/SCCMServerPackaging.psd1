@@ -1,6 +1,6 @@
 @{
     RootModule        = 'SCCMServerPackaging.psm1'
-    ModuleVersion     = '0.1.0'
+    ModuleVersion     = '0.2.0'
     GUID              = 'e8a2b6c4-1f3d-4a57-9c0b-5d8f2a7b1e64'
     Author            = 'Server Packaging'
     CompanyName       = 'Server Packaging'
