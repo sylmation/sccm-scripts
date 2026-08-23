@@ -6,6 +6,7 @@ Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 
 $script:ModuleRoot = $PSScriptRoot
 $script:TemplateRoot = Join-Path $PSScriptRoot 'Templates'
+$script:LogPath = $null
 
 #region Logging
 
@@ -58,6 +59,7 @@ function Get-PCXMsiProperty {
     $installer = $null
     $database = $null
     $view = $null
+    $record = $null
     try {
         $installer = New-Object -ComObject WindowsInstaller.Installer
         $database = $installer.GetType().InvokeMember(
@@ -75,7 +77,7 @@ function Get-PCXMsiProperty {
         return $null
     }
     finally {
-        foreach ($comObject in @($view, $database, $installer)) {
+        foreach ($comObject in @($record, $view, $database, $installer)) {
             if ($comObject) {
                 [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($comObject)
             }
@@ -241,10 +243,13 @@ function New-PCXPackageScript {
     }
     if ($IncludeUpgrade) { $templates['Upgrade.ps1'] = 'Upgrade.ps1.template' }
 
-    $created = foreach ($name in $templates.Keys) {
+    # Existing scripts are still emitted so that the caller creates a program for
+    # every expected script, not only the ones written on this run.
+    foreach ($name in $templates.Keys) {
         $destination = Join-Path $Metadata.SourcePath $name
         if ((Test-Path -LiteralPath $destination) -and -not $Force) {
-            Write-PCXLog -Message "Skipping '$destination' because it already exists. Use -Force to overwrite." -Level Warning
+            Write-PCXLog -Message "Keeping the existing '$destination'. Use -Force to overwrite." -Level Warning
+            $destination
             continue
         }
 
@@ -259,8 +264,6 @@ function New-PCXPackageScript {
         }
         $destination
     }
-
-    $created
 }
 
 #endregion
@@ -315,8 +318,8 @@ function Get-PCXDistributionPointGroup {
     [CmdletBinding()]
     param([string]$SiteCode)
 
+    $location = Get-Location
     try {
-        $location = Get-Location
         Connect-PCXConfigMgr -SiteCode $SiteCode | Out-Null
         Get-CMDistributionPointGroup | Select-Object -ExpandProperty Name | Sort-Object
     }
@@ -325,7 +328,7 @@ function Get-PCXDistributionPointGroup {
         @()
     }
     finally {
-        if ($location) { Set-Location $location }
+        Set-Location $location
     }
 }
 
