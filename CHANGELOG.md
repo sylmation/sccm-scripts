@@ -6,7 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
-Nothing yet.
+### Added
+
+- `-SilentArguments` and `-UninstallArguments` on `Get-SPkgPackagePlan`, `New-SPkgPackage` and
+  `New-SPkgPackageScript`, and a matching **Silent Switches** field in the GUI, pre-filled with the
+  detected value. The plan reports whether the switches were detected or overridden.
+- Recognition of WiX Burn, InstallAware and Advanced Installer EXE wrappers on top of Inno Setup,
+  NSIS and InstallShield.
+- Plan blockers, separate from warnings: reasons creation is refused outright. The GUI disables
+  **Create Package** while any are present and `New-SPkgPackage` throws.
+
+### Changed
+
+- An unrecognised installer engine no longer falls back to `/S`. Because these packages must
+  install with no UI, an unknown engine is a blocker until the operator supplies the switches — the
+  old guess could leave the installer waiting on its own interactive UI on a server.
+- A missing installer is now a blocker rather than a warning.
 
 ## 0.1.0 - unreleased
 

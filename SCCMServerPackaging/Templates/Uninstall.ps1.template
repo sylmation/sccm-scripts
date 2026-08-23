@@ -74,7 +74,7 @@ else {
                 $file = $parts[0]
                 $existingArguments = if ($parts.Count -gt 1) { $parts[1] } else { '' }
             }
-            $silent = if ($existingArguments -match '/S|/silent|/qn') { $existingArguments } else { "$existingArguments {{SilentArguments}}".Trim() }
+            $silent = if ($existingArguments -match '/S|/silent|/qn') { $existingArguments } else { "$existingArguments {{UninstallArguments}}".Trim() }
             $process = Start-Process -FilePath $file -ArgumentList $silent -Wait -PassThru
         }
         if ($process.ExitCode -ne 0) { $exitCode = $process.ExitCode }

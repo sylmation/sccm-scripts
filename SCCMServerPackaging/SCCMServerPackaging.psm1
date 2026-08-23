@@ -193,21 +193,92 @@ function Get-SPkgSourceMetadata {
 
 #region Script generation
 
-function Get-SPkgSilentArgument {
+# Silent switches per installer engine. An engine that is not in here has no
+# known-good silent switch, so the operator has to supply one: a package that
+# might show a dialog is useless on a server with nobody logged on.
+$script:SilentArgumentTable = [ordered]@{
+    'Inno Setup'    = @{ Signature = 'Inno Setup'; Arguments = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' }
+    'NSIS'          = @{ Signature = 'Nullsoft\.NSIS'; Arguments = '/S' }
+    'InstallShield' = @{ Signature = 'InstallShield'; Arguments = '/s /v"/qn"' }
+    'WiX Burn'      = @{ Signature = 'wixburn|WixBundle'; Arguments = '/quiet /norestart' }
+    'InstallAware'  = @{ Signature = 'InstallAware'; Arguments = '/s' }
+    'MSI wrapper'   = @{ Signature = 'Advanced Installer'; Arguments = '/exenoui /qn' }
+}
+
+function Get-SPkgInstallerEngine {
     <#
     .SYNOPSIS
-        Best-effort silent switch for a non-MSI installer.
+        Identifies the engine that built an EXE installer, or 'Unknown'.
     #>
     [CmdletBinding()]
+    [OutputType([string])]
     param([Parameter(Mandatory)][string]$Path)
 
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     $text = [System.Text.Encoding]::ASCII.GetString($bytes)
 
-    if ($text -match 'Inno Setup') { return '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' }
-    if ($text -match 'Nullsoft\.NSIS') { return '/S' }
-    if ($text -match 'InstallShield') { return '/s /v"/qn"' }
-    return '/S'
+    foreach ($engine in $script:SilentArgumentTable.Keys) {
+        if ($text -match $script:SilentArgumentTable[$engine].Signature) { return $engine }
+    }
+    'Unknown'
+}
+
+function Get-SPkgSilentArgument {
+    <#
+    .SYNOPSIS
+        Silent switch for a non-MSI installer, or $null when the engine is unknown.
+    .DESCRIPTION
+        Returns nothing for an unrecognised installer rather than guessing: a
+        wrong switch is usually treated as an unknown argument and the installer
+        falls back to its interactive UI, which on a server means a deployment
+        that hangs until it times out.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $engine = Get-SPkgInstallerEngine -Path $Path
+    if ($engine -eq 'Unknown') { return $null }
+    $script:SilentArgumentTable[$engine].Arguments
+}
+
+function Resolve-SPkgSilentArgument {
+    <#
+    .SYNOPSIS
+        Works out the silent switches for an installer and where they came from.
+    #>
+    [CmdletBinding()]
+    param(
+        [pscustomobject]$Installer,
+        [string]$SilentArguments
+    )
+
+    if (-not $Installer) {
+        return [pscustomobject]@{ Arguments = $null; Engine = $null; Source = 'None' }
+    }
+
+    if ($Installer.Type -eq 'MSI') {
+        $engine = 'Windows Installer'
+        $detected = '/qn /norestart'
+    }
+    else {
+        $engine = Get-SPkgInstallerEngine -Path $Installer.Path
+        $detected = Get-SPkgSilentArgument -Path $Installer.Path
+    }
+
+    if ($SilentArguments) {
+        return [pscustomobject]@{
+            Arguments = $SilentArguments
+            Engine    = $engine
+            Source    = if ($SilentArguments -eq $detected) { 'Detected' } else { 'Override' }
+        }
+    }
+
+    [pscustomobject]@{
+        Arguments = $detected
+        Engine    = $engine
+        Source    = if ($detected) { 'Detected' } else { 'Unknown' }
+    }
 }
 
 function New-SPkgPackageScript {
@@ -223,6 +294,8 @@ function New-SPkgPackageScript {
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory)][pscustomobject]$Metadata,
+        [string]$SilentArguments,
+        [string]$UninstallArguments,
         [switch]$IncludeUpgrade,
         [switch]$Force
     )
@@ -233,18 +306,25 @@ function New-SPkgPackageScript {
     }
 
     $relativePath = $installer.Path.Substring($Metadata.SourcePath.TrimEnd('\').Length).TrimStart('\')
-    $silentArguments = if ($installer.Type -eq 'MSI') { '/qn /norestart' } else { Get-SPkgSilentArgument -Path $installer.Path }
+    $silent = Resolve-SPkgSilentArgument -Installer $installer -SilentArguments $SilentArguments
+    if (-not $silent.Arguments) {
+        throw ("The installer engine behind '$($installer.FileName)' was not recognised, so no silent " +
+            'switches are known. Pass -SilentArguments with the vendor documented switches; these ' +
+            'packages must install without any UI.')
+    }
+    if (-not $UninstallArguments) { $UninstallArguments = $silent.Arguments }
 
     $tokens = @{
-        '{{PackageName}}'     = $Metadata.PackageName
-        '{{Company}}'         = [string]$Metadata.Company
-        '{{Product}}'         = [string]$Metadata.Product
-        '{{Version}}'         = [string]$Metadata.Version
-        '{{InstallerType}}'   = $installer.Type
-        '{{InstallerFile}}'   = $relativePath
-        '{{ProductCode}}'     = [string]$installer.ProductCode
-        '{{SilentArguments}}' = $silentArguments
-        '{{GeneratedOn}}'     = (Get-Date -Format 'u')
+        '{{PackageName}}'        = $Metadata.PackageName
+        '{{Company}}'            = [string]$Metadata.Company
+        '{{Product}}'            = [string]$Metadata.Product
+        '{{Version}}'            = [string]$Metadata.Version
+        '{{InstallerType}}'      = $installer.Type
+        '{{InstallerFile}}'      = $relativePath
+        '{{ProductCode}}'        = [string]$installer.ProductCode
+        '{{SilentArguments}}'    = $silent.Arguments
+        '{{UninstallArguments}}' = $UninstallArguments
+        '{{GeneratedOn}}'        = (Get-Date -Format 'u')
     }
 
     $templates = [ordered]@{
@@ -301,6 +381,8 @@ function Get-SPkgPackagePlan {
         [string]$Product,
         [string]$Version,
         [string]$DistributionPointGroupName,
+        [string]$SilentArguments,
+        [string]$UninstallArguments,
         [switch]$IncludeUpgrade,
         [switch]$Force,
         [string]$SiteCode,
@@ -315,9 +397,12 @@ function Get-SPkgPackagePlan {
     if ($Version) { $metadata.Version = $Version }
 
     $warnings = [System.Collections.Generic.List[string]]::new()
+    # Blockers are the reasons New-SPkgPackage would refuse to create anything,
+    # as opposed to warnings, which are worth reading but not fatal.
+    $blockers = [System.Collections.Generic.List[string]]::new()
     $installer = $metadata.Installer
     if (-not $installer) {
-        $warnings.Add("No .msi or .exe installer was found under '$($metadata.SourcePath)'.")
+        $blockers.Add("No .msi or .exe installer was found under '$($metadata.SourcePath)'.")
     }
     if (-not $metadata.Version) {
         $warnings.Add('No version could be derived from the folder name or the installer.')
@@ -326,15 +411,12 @@ function Get-SPkgPackagePlan {
         $warnings.Add('The source path is not a UNC path; the site server will not be able to reach it.')
     }
 
-    $silentArguments = $null
-    if ($installer) {
-        $silentArguments = if ($installer.Type -eq 'MSI') {
-            '/qn /norestart'
-        }
-        else {
-            Get-SPkgSilentArgument -Path $installer.Path
-        }
+    $silent = Resolve-SPkgSilentArgument -Installer $installer -SilentArguments $SilentArguments
+    if ($installer -and -not $silent.Arguments) {
+        $blockers.Add("The installer engine behind '$($installer.FileName)' was not recognised, so the " +
+            'silent switches have to be supplied before this can be packaged.')
     }
+    $resolvedUninstallArguments = if ($UninstallArguments) { $UninstallArguments } else { $silent.Arguments }
 
     $scriptNames = [System.Collections.Generic.List[string]]::new()
     $scriptNames.Add('Install.ps1')
@@ -389,12 +471,16 @@ function Get-SPkgPackagePlan {
         Product                    = $metadata.Product
         Version                    = $metadata.Version
         Installer                  = $installer
-        SilentArguments            = $silentArguments
+        InstallerEngine            = $silent.Engine
+        SilentArguments            = $silent.Arguments
+        SilentArgumentSource       = $silent.Source
+        UninstallArguments         = $resolvedUninstallArguments
         Scripts                    = @($scripts)
         Programs                   = @($programs)
         DistributionPointGroupName = $DistributionPointGroupName
         ExistingPackage            = $existingPackage
         Warnings                   = @($warnings)
+        Blockers                   = @($blockers)
         Metadata                   = $metadata
     }
 }
@@ -419,9 +505,10 @@ function Format-SPkgPackagePlan {
 
         $lines.Add('INSTALLER')
         if ($Plan.Installer) {
-            $lines.Add("  $($Plan.Installer.Type) $($Plan.Installer.FileName)")
+            $lines.Add("  $($Plan.Installer.Type) $($Plan.Installer.FileName) ($($Plan.InstallerEngine))")
             if ($Plan.Installer.ProductCode) { $lines.Add("  ProductCode: $($Plan.Installer.ProductCode)") }
-            $lines.Add("  Silent args: $($Plan.SilentArguments)")
+            $lines.Add("  Install silently with  : $(if ($Plan.SilentArguments) { "$($Plan.SilentArguments)  [$($Plan.SilentArgumentSource)]" } else { 'UNKNOWN - supply the silent switches' })")
+            $lines.Add("  Uninstall silently with: $($Plan.UninstallArguments)")
         }
         else {
             $lines.Add('  None detected.')
@@ -444,6 +531,12 @@ function Format-SPkgPackagePlan {
         $lines.Add('DISTRIBUTION')
         $lines.Add("  $(if ($Plan.DistributionPointGroupName) { $Plan.DistributionPointGroupName } else { 'None - content will not be distributed.' })")
         $lines.Add('  No deployment to a collection is created.')
+
+        if ($Plan.Blockers) {
+            $lines.Add('')
+            $lines.Add('BLOCKERS - nothing will be created until these are resolved')
+            foreach ($blocker in $Plan.Blockers) { $lines.Add("  X $blocker") }
+        }
 
         if ($Plan.Warnings) {
             $lines.Add('')
@@ -541,6 +634,8 @@ function New-SPkgPackage {
         [string]$Product,
         [string]$Version,
         [string]$DistributionPointGroupName,
+        [string]$SilentArguments,
+        [string]$UninstallArguments,
         [switch]$IncludeUpgrade,
         [switch]$Force,
         [string]$SiteCode,
@@ -549,12 +644,18 @@ function New-SPkgPackage {
 
     $plan = Get-SPkgPackagePlan -SourcePath $SourcePath -PackageName $PackageName -Company $Company `
         -Product $Product -Version $Version -DistributionPointGroupName $DistributionPointGroupName `
+        -SilentArguments $SilentArguments -UninstallArguments $UninstallArguments `
         -IncludeUpgrade:$IncludeUpgrade -Force:$Force -ClientShell $ClientShell -SkipSiteCheck
     $metadata = $plan.Metadata
 
+    if ($plan.Blockers) {
+        throw "This package cannot be created: $($plan.Blockers -join ' ')"
+    }
+
     Set-SPkgLogPath -Path (Join-Path $env:TEMP ('SCCMServerPackaging-{0}.log' -f (Get-Date -Format 'yyyyMMdd')))
 
-    $scripts = New-SPkgPackageScript -Metadata $metadata -IncludeUpgrade:$IncludeUpgrade -Force:$Force
+    $scripts = New-SPkgPackageScript -Metadata $metadata -SilentArguments $plan.SilentArguments `
+        -UninstallArguments $plan.UninstallArguments -IncludeUpgrade:$IncludeUpgrade -Force:$Force
 
     $location = Get-Location
     try {
@@ -633,7 +734,7 @@ function Show-SPkgPackageTool {
 
     $form = New-Object System.Windows.Forms.Form -Property @{
         Text            = 'Server Packaging Tool'
-        ClientSize      = New-Object System.Drawing.Size(460, 700)
+        ClientSize      = New-Object System.Drawing.Size(460, 762)
         StartPosition   = 'CenterScreen'
         FormBorderStyle = 'FixedDialog'
         MaximizeBox     = $false
@@ -642,7 +743,7 @@ function Show-SPkgPackageTool {
 
     $y = 15
     $controls = @{}
-    foreach ($field in 'Source Path', 'Package Name', 'Company', 'Product', 'Version') {
+    foreach ($field in 'Source Path', 'Package Name', 'Company', 'Product', 'Version', 'Silent Switches') {
         $label = New-Object System.Windows.Forms.Label -Property @{
             Text     = "$($field):"
             Location = New-Object System.Drawing.Point(15, $y)
@@ -734,22 +835,34 @@ function Show-SPkgPackageTool {
                 -Company $controls['Company'].Text.Trim() `
                 -Product $controls['Product'].Text.Trim() `
                 -Version $controls['Version'].Text.Trim() `
+                -SilentArguments $controls['Silent Switches'].Text.Trim() `
                 -DistributionPointGroupName $groupBox.Text.Trim() `
                 -IncludeUpgrade:$upgradeCheck.Checked `
                 -SiteCode $SiteCode
             $currentPlan.Value = $plan
+            if (-not $controls['Silent Switches'].Text.Trim() -and $plan.SilentArguments) {
+                $controls['Silent Switches'].Text = $plan.SilentArguments
+            }
             $previewBox.Text = Format-SPkgPackagePlan -Plan $plan
-            $status.Text = if ($plan.Warnings) {
-                "Preview ready with $($plan.Warnings.Count) warning(s)."
+            # A package that could show UI must not be creatable, so the button
+            # follows the plan rather than the operator's optimism.
+            $create.Enabled = -not $plan.Blockers
+            if ($plan.Blockers) {
+                $status.ForeColor = [System.Drawing.Color]::Firebrick
+                $status.Text = $plan.Blockers[0]
+            }
+            elseif ($plan.Warnings) {
+                $status.ForeColor = [System.Drawing.Color]::DarkOrange
+                $status.Text = "Preview ready with $($plan.Warnings.Count) warning(s)."
             }
             else {
-                'Preview ready.'
+                $status.Text = 'Preview ready.'
             }
-            if ($plan.Warnings) { $status.ForeColor = [System.Drawing.Color]::DarkOrange }
         }
         catch {
             $currentPlan.Value = $null
             $previewBox.Text = ''
+            $create.Enabled = $false
             $status.ForeColor = [System.Drawing.Color]::Firebrick
             $status.Text = $_.Exception.Message
         }
@@ -764,6 +877,7 @@ function Show-SPkgPackageTool {
             $controls['Company'].Text = $metadata.Company
             $controls['Product'].Text = $metadata.Product
             $controls['Version'].Text = $metadata.Version
+            $controls['Silent Switches'].Text = [string](Resolve-SPkgSilentArgument -Installer $metadata.Installer).Arguments
             $status.Text = if ($metadata.Installer) {
                 "Detected $($metadata.Installer.Type) installer: $($metadata.Installer.FileName)"
             }
@@ -786,7 +900,7 @@ function Show-SPkgPackageTool {
             }
         })
     $controls['Source Path'].Add_Leave($populate)
-    foreach ($field in 'Package Name', 'Company', 'Product', 'Version') {
+    foreach ($field in 'Package Name', 'Company', 'Product', 'Version', 'Silent Switches') {
         $controls[$field].Add_Leave($refreshPreview)
     }
     $preview.Add_Click($refreshPreview)
@@ -798,7 +912,7 @@ function Show-SPkgPackageTool {
             # Rebuilt unconditionally so the confirmed plan reflects the current
             # field values rather than the last previewed ones.
             & $refreshPreview
-            if (-not $currentPlan.Value) { return }
+            if (-not $currentPlan.Value -or $currentPlan.Value.Blockers) { return }
 
             $confirmation = [System.Windows.Forms.MessageBox]::Show(
                 (Format-SPkgPackagePlan -Plan $currentPlan.Value),
@@ -819,6 +933,7 @@ function Show-SPkgPackageTool {
                     -Company $controls['Company'].Text.Trim() `
                     -Product $controls['Product'].Text.Trim() `
                     -Version $controls['Version'].Text.Trim() `
+                    -SilentArguments $controls['Silent Switches'].Text.Trim() `
                     -DistributionPointGroupName $groupBox.Text.Trim() `
                     -IncludeUpgrade:$upgradeCheck.Checked `
                     -SiteCode $SiteCode
