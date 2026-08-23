@@ -46,7 +46,8 @@ for ($i = $start + 1; $i -lt $lines.Count; $i++) {
     if ($lines[$i] -match '^##\s') { $end = $i; break }
 }
 
-$notes = ($lines[($start + 1)..($end - 1)] -join "`n").Trim()
+# A range like 5..4 counts backwards, so an empty section has to be caught first.
+$notes = if ($end -gt ($start + 1)) { ($lines[($start + 1)..($end - 1)] -join "`n").Trim() } else { '' }
 if (-not $notes) { throw 'The Unreleased section is empty, so there is nothing to release.' }
 
 # The Unreleased heading stays behind for the next pull request to write under.

@@ -42,7 +42,8 @@ if ($RequireUnreleased) {
     for ($i = $start + 1; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match '^##\s') { $end = $i; break }
     }
-    if (-not ($lines[($start + 1)..($end - 1)] -join "`n").Trim()) {
+    # A range like 5..4 counts backwards, so an empty section has to be caught first.
+    if ($end -le ($start + 1) -or -not ($lines[($start + 1)..($end - 1)] -join "`n").Trim()) {
         throw 'The Unreleased section is empty; describe this change there so the release has notes.'
     }
 }

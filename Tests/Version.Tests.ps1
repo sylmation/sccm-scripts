@@ -21,14 +21,13 @@ BeforeAll {
 }
 "@
 
+        # With no entries the next heading follows the Unreleased heading directly.
+        $body = if ($Unreleased) { "`n`n$Unreleased`n" } else { '' }
         $changelog = Join-Path $root 'CHANGELOG.md'
         Set-Content -LiteralPath $changelog -Value @"
 # Changelog
 
-## Unreleased
-
-$Unreleased
-
+## Unreleased$body
 $LatestSection
 
 - Older history.
@@ -62,7 +61,7 @@ Describe 'Update-Version' {
         $changelog | Should -BeLike '*## 1.2.3 - 2026-01-01*'
     }
 
-    It 'refuses to release nothing' {
+    It 'refuses to release nothing, even with the next heading on the very next line' {
         $fixture = New-VersionFixture -Unreleased ''
         { & $UpdateScript -ManifestPath $fixture.Manifest -ChangelogPath $fixture.Changelog } |
             Should -Throw '*nothing to release*'
