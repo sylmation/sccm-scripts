@@ -89,6 +89,23 @@ Add `-SkipSiteCheck` to skip the duplicate-package lookup when the ConfigMgr con
 available. `New-SPkgPackage` builds the same plan internally, so the preview is exactly what gets
 created rather than a separate rendering of it.
 
+## Tests
+
+```powershell
+Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser
+Invoke-Pester -Path .\Tests
+```
+
+`Tests/SCCMServerPackaging.Tests.ps1` covers the parts that do not need a site: metadata derivation,
+installer detection, silent-switch guessing, script generation (including the keep-existing,
+`-Force` and `-WhatIf` behaviour), the package plan and its warnings, and that the manifest exports
+match the module. They build throwaway source folders under the temp directory, so they run on
+Linux and macOS as well as Windows.
+
+CI (`.github/workflows/ci.yml`) runs Pester and PSScriptAnalyzer on `windows-latest` under both
+Windows PowerShell 5.1 and PowerShell 7; analyzer errors fail the build and warnings are printed.
+Everything that talks to the CMSite provider is still only exercisable against a real site.
+
 ## What gets created
 
 In the source folder:

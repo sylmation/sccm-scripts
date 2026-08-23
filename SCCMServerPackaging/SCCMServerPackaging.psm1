@@ -1,8 +1,18 @@
 #Requires -Version 5.1
 Set-StrictMode -Version Latest
 
-Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
-Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+# WinForms only exists on Windows; the rest of the module (metadata, script
+# generation, planning) is loadable anywhere, which is what the tests use.
+$isWindowsHost = -not (Get-Variable -Name IsWindows -ErrorAction SilentlyContinue) -or $IsWindows
+if ($isWindowsHost) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+    }
+    catch {
+        Write-Warning "WinForms is unavailable, so the GUI cannot be shown: $($_.Exception.Message)"
+    }
+}
 
 $script:ModuleRoot = $PSScriptRoot
 $script:TemplateRoot = Join-Path $PSScriptRoot 'Templates'
