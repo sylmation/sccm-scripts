@@ -6,6 +6,17 @@ on:
   pull_request:
 
 jobs:
+  version:
+    name: Version and changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the manifest version and the changelog
+        shell: pwsh
+        # A pull request has to leave notes behind, because the release workflow
+        # builds the release from the Unreleased section when it lands.
+        run: ./Scripts/Test-Version.ps1 -RequireUnreleased:$${{ github.event_name == 'pull_request' }}
+
   test:
     name: Pester and PSScriptAnalyzer (${{ matrix.shell }})
     runs-on: windows-latest

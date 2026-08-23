@@ -11,6 +11,7 @@ software source folder, complete with generated install, uninstall and upgrade s
 | `SCCMServerPackaging/SCCMServerPackaging.psm1` | The module: source inspection, script generation, ConfigMgr package creation, WinForms GUI. |
 | `SCCMServerPackaging/Templates/` | Templates for the generated `Install.ps1`, `Uninstall.ps1` and `Upgrade.ps1`. |
 | `Tests/` | Pester tests for everything that does not need a ConfigMgr site. |
+| `Scripts/` | Repository maintenance: version bump and changelog checks used by CI and the release workflow. |
 | `CHANGELOG.md` | Notable changes per version. |
 
 ## Requirements
@@ -20,6 +21,10 @@ software source folder, complete with generated install, uninstall and upgrade s
   `ConfigurationManager` module and the `CMSite` provider), version 2010 or later for
   PowerShell 7. From 2103 the module also requires .NET Framework 4.7.2 or later.
 - Read/write access to the package source share and rights to create packages in the site.
+
+No modules have to be installed from the gallery: `ConfigurationManager` comes with the console and
+is imported from `SMS_ADMIN_UI_PATH`, and WinForms and the Windows Installer COM API are part of
+Windows. `Pester` 5.5+ and `PSScriptAnalyzer` 1.21+ are needed only to run the tests.
 
 ### PowerShell 7 notes
 
@@ -166,6 +171,21 @@ directory, so they run on Linux and macOS as well as Windows.
 CI (`.github/workflows/ci.yml`) runs Pester and PSScriptAnalyzer on `windows-latest` under both
 Windows PowerShell 5.1 and PowerShell 7; analyzer errors fail the build and warnings are printed.
 Everything that talks to the CMSite provider is still only exercisable against a real site.
+
+## Releases
+
+Every pull request describes its change under `## Unreleased` in `CHANGELOG.md`; CI fails the pull
+request if that section is empty or if the manifest version and the changelog have drifted apart.
+
+When the pull request lands on `main`, `.github/workflows/release.yml` bumps `ModuleVersion`, turns
+the Unreleased entries into a dated version section, commits, tags `v<version>` and publishes a
+GitHub release with those entries as the notes. The bump is `patch` unless the pull request carries
+a `release:minor` or `release:major` label. Run the workflow by hand (Actions → Release) to choose
+the part explicitly, or locally to see the result:
+
+```powershell
+.\Scripts\Update-Version.ps1 -Bump minor -WhatIf
+```
 
 ## What gets created
 

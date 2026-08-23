@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version part to increase
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # The workflow pushes its own version commit; releasing that again would loop.
+    if: "!startsWith(github.event.head_commit.message, 'Release v')"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide the version part to increase
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BUMP: ${{ github.event.inputs.bump }}
+        shell: pwsh
+        run: |
+          $bump = $env:INPUT_BUMP
+          if (-not $bump) {
+            # A release:major or release:minor label on the merged pull request
+            # overrides the default; anything else is a patch.
+            $labels = gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" `
+              --jq '.[].labels[].name' 2>$null
+            $bump = switch -Regex ($labels -join ',') {
+              'release:major' { 'major'; break }
+              'release:minor' { 'minor'; break }
+              default { 'patch' }
+            }
+          }
+          "bump=$bump" >> $env:GITHUB_OUTPUT
+
+      - name: Check there is anything to release
+        id: notes
+        shell: pwsh
+        run: |
+          try {
+            ./Scripts/Test-Version.ps1 -RequireUnreleased | Out-Host
+            "release=true" >> $env:GITHUB_OUTPUT
+          }
+          catch {
+            Write-Host "Nothing to release: $($_.Exception.Message)"
+            "release=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Bump the version and roll the changelog
+        id: version
+        if: steps.notes.outputs.release == 'true'
+        shell: pwsh
+        run: |
+          $result = ./Scripts/Update-Version.ps1 -Bump '${{ steps.bump.outputs.bump }}'
+          "version=$($result.Version)" >> $env:GITHUB_OUTPUT
+          $result.Notes | Set-Content -LiteralPath release-notes.md
+
+      - name: Commit, tag and release
+        if: steps.notes.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add SCCMServerPackaging/SCCMServerPackaging.psd1 CHANGELOG.md
+          git commit -m "Release v$VERSION"
+          git tag -a "v$VERSION" -m "v$VERSION"
+          git push origin HEAD:main "v$VERSION"
+          gh release create "v$VERSION" --title "v$VERSION" --notes-file release-notes.md

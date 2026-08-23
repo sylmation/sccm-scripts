@@ -18,6 +18,11 @@ All notable changes to this project are documented here. The format follows
 - `-Transform` and `-MsiProperty` for MSI packages, which build a checked `TRANSFORMS="..."` and
   `PROPERTY="value"` command line: the transform must live in the source folder and property names
   must be uppercase, or the plan blocks.
+- Release automation: merging to `main` bumps `ModuleVersion`, turns the Unreleased entries into a
+  dated section, tags `v<version>` and publishes a GitHub release with those notes. The part that
+  increases is `patch` unless the pull request carries a `release:minor` or `release:major` label.
+- A CI check (`Scripts/Test-Version.ps1`) that fails a pull request whose manifest version and
+  changelog disagree, or which adds nothing to the Unreleased section.
 - Plan blockers, separate from warnings: reasons creation is refused outright. The GUI disables
   **Create Package** while any are present and `New-SPkgPackage` throws.
 
