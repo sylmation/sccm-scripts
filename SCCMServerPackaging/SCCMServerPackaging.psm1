@@ -268,6 +268,185 @@ function New-SPkgPackageScript {
 
 #endregion
 
+#region Preview
+
+function Get-SPkgPackagePlan {
+    <#
+    .SYNOPSIS
+        Works out exactly what New-SPkgPackage would create, without creating anything.
+    .DESCRIPTION
+        Returns the derived metadata, the detected installer, the scripts that
+        would be written (and whether an existing one would be kept) and the
+        program command lines, so the operator can check the whole package
+        before it lands in the site.
+    .EXAMPLE
+        Get-SPkgPackagePlan -SourcePath '\\srv\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0' |
+            Format-SPkgPackagePlan
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [string]$PackageName,
+        [string]$Company,
+        [string]$Product,
+        [string]$Version,
+        [string]$DistributionPointGroupName,
+        [switch]$IncludeUpgrade,
+        [switch]$Force,
+        [string]$SiteCode,
+        [ValidateNotNullOrEmpty()][string]$ClientShell = 'powershell.exe',
+        [switch]$SkipSiteCheck
+    )
+
+    $metadata = Get-SPkgSourceMetadata -SourcePath $SourcePath
+    if ($PackageName) { $metadata.PackageName = $PackageName }
+    if ($Company) { $metadata.Company = $Company }
+    if ($Product) { $metadata.Product = $Product }
+    if ($Version) { $metadata.Version = $Version }
+
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $installer = $metadata.Installer
+    if (-not $installer) {
+        $warnings.Add("No .msi or .exe installer was found under '$($metadata.SourcePath)'.")
+    }
+    if (-not $metadata.Version) {
+        $warnings.Add('No version could be derived from the folder name or the installer.')
+    }
+    if ($metadata.SourcePath -notmatch '^\\\\') {
+        $warnings.Add('The source path is not a UNC path; the site server will not be able to reach it.')
+    }
+
+    $silentArguments = $null
+    if ($installer) {
+        $silentArguments = if ($installer.Type -eq 'MSI') {
+            '/qn /norestart'
+        }
+        else {
+            Get-SPkgSilentArgument -Path $installer.Path
+        }
+    }
+
+    $scriptNames = [System.Collections.Generic.List[string]]::new()
+    $scriptNames.Add('Install.ps1')
+    $scriptNames.Add('Uninstall.ps1')
+    if ($IncludeUpgrade) { $scriptNames.Add('Upgrade.ps1') }
+
+    $scripts = foreach ($name in $scriptNames) {
+        $destination = Join-Path $metadata.SourcePath $name
+        $exists = Test-Path -LiteralPath $destination
+        [pscustomobject]@{
+            Name   = $name
+            Path   = $destination
+            Exists = $exists
+            Action = if (-not $exists) { 'Create' } elseif ($Force) { 'Overwrite' } else { 'Keep existing' }
+        }
+    }
+    if ($scripts | Where-Object { $_.Action -eq 'Keep existing' }) {
+        $warnings.Add('Some scripts already exist and will be reused as-is; pass -Force to regenerate them.')
+    }
+
+    $programs = foreach ($script in $scripts) {
+        $action = [System.IO.Path]::GetFileNameWithoutExtension($script.Name)
+        [pscustomobject]@{
+            ScriptName  = $script.Name
+            Name        = "$action $($metadata.Product) $($metadata.Version)"
+            CommandLine = "$ClientShell -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `".\$($script.Name)`""
+        }
+    }
+
+    $existingPackage = $null
+    if (-not $SkipSiteCheck) {
+        $location = Get-Location
+        try {
+            Connect-SPkgConfigMgr -SiteCode $SiteCode | Out-Null
+            $existingPackage = Get-CMPackage -Name $metadata.PackageName -Fast -ErrorAction SilentlyContinue
+            if ($existingPackage) {
+                $warnings.Add("A package named '$($metadata.PackageName)' already exists ($($existingPackage.PackageID)); creation will fail.")
+            }
+        }
+        catch {
+            $warnings.Add("Could not check the site for an existing package: $($_.Exception.Message)")
+        }
+        finally {
+            Set-Location $location
+        }
+    }
+
+    [pscustomobject]@{
+        PackageName                = $metadata.PackageName
+        SourcePath                 = $metadata.SourcePath
+        Company                    = $metadata.Company
+        Product                    = $metadata.Product
+        Version                    = $metadata.Version
+        Installer                  = $installer
+        SilentArguments            = $silentArguments
+        Scripts                    = @($scripts)
+        Programs                   = @($programs)
+        DistributionPointGroupName = $DistributionPointGroupName
+        ExistingPackage            = $existingPackage
+        Warnings                   = @($warnings)
+        Metadata                   = $metadata
+    }
+}
+
+function Format-SPkgPackagePlan {
+    <#
+    .SYNOPSIS
+        Renders a package plan as readable text for the preview pane or console.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory, ValueFromPipeline)][pscustomobject]$Plan)
+
+    process {
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $lines.Add('PACKAGE')
+        $lines.Add("  Name       : $($Plan.PackageName)")
+        $lines.Add("  Manufacturer: $($Plan.Company)")
+        $lines.Add("  Version    : $($Plan.Version)")
+        $lines.Add("  Source     : $($Plan.SourcePath)")
+        $lines.Add('')
+
+        $lines.Add('INSTALLER')
+        if ($Plan.Installer) {
+            $lines.Add("  $($Plan.Installer.Type) $($Plan.Installer.FileName)")
+            if ($Plan.Installer.ProductCode) { $lines.Add("  ProductCode: $($Plan.Installer.ProductCode)") }
+            $lines.Add("  Silent args: $($Plan.SilentArguments)")
+        }
+        else {
+            $lines.Add('  None detected.')
+        }
+        $lines.Add('')
+
+        $lines.Add('SCRIPTS')
+        foreach ($script in $Plan.Scripts) {
+            $lines.Add("  [$($script.Action)] $($script.Path)")
+        }
+        $lines.Add('')
+
+        $lines.Add('PROGRAMS')
+        foreach ($program in $Plan.Programs) {
+            $lines.Add("  $($program.Name)")
+            $lines.Add("    $($program.CommandLine)")
+        }
+        $lines.Add('')
+
+        $lines.Add('DISTRIBUTION')
+        $lines.Add("  $(if ($Plan.DistributionPointGroupName) { $Plan.DistributionPointGroupName } else { 'None - content will not be distributed.' })")
+        $lines.Add('  No deployment to a collection is created.')
+
+        if ($Plan.Warnings) {
+            $lines.Add('')
+            $lines.Add('WARNINGS')
+            foreach ($warning in $Plan.Warnings) { $lines.Add("  ! $warning") }
+        }
+
+        $lines -join [Environment]::NewLine
+    }
+}
+
+#endregion
+
 #region ConfigMgr
 
 function Connect-SPkgConfigMgr {
@@ -358,11 +537,10 @@ function New-SPkgPackage {
         [ValidateNotNullOrEmpty()][string]$ClientShell = 'powershell.exe'
     )
 
-    $metadata = Get-SPkgSourceMetadata -SourcePath $SourcePath
-    if ($PackageName) { $metadata.PackageName = $PackageName }
-    if ($Company) { $metadata.Company = $Company }
-    if ($Product) { $metadata.Product = $Product }
-    if ($Version) { $metadata.Version = $Version }
+    $plan = Get-SPkgPackagePlan -SourcePath $SourcePath -PackageName $PackageName -Company $Company `
+        -Product $Product -Version $Version -DistributionPointGroupName $DistributionPointGroupName `
+        -IncludeUpgrade:$IncludeUpgrade -Force:$Force -ClientShell $ClientShell -SkipSiteCheck
+    $metadata = $plan.Metadata
 
     Set-SPkgLogPath -Path (Join-Path $env:TEMP ('SCCMServerPackaging-{0}.log' -f (Get-Date -Format 'yyyyMMdd')))
 
@@ -388,15 +566,16 @@ function New-SPkgPackage {
 
         foreach ($script in $scripts) {
             $scriptName = Split-Path -Path $script -Leaf
-            $action = [System.IO.Path]::GetFileNameWithoutExtension($scriptName)
+            $program = $plan.Programs | Where-Object ScriptName -EQ $scriptName | Select-Object -First 1
+            if (-not $program) { continue }
             New-CMProgram -PackageId $package.PackageID `
-                -StandardProgramName "$action $($metadata.Product) $($metadata.Version)" `
-                -CommandLine "$ClientShell -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -File `".\$scriptName`"" `
+                -StandardProgramName $program.Name `
+                -CommandLine $program.CommandLine `
                 -RunType Hidden `
                 -ProgramRunType WhetherOrNotUserIsLoggedOn `
                 -RunMode RunWithAdministrativeRights `
                 -DriveMode RunWithUnc | Out-Null
-            Write-SPkgLog -Message "Created program '$action' for $($package.PackageID)"
+            Write-SPkgLog -Message "Created program '$($program.Name)' for $($package.PackageID)"
         }
 
         if ($DistributionPointGroupName) {
@@ -444,7 +623,7 @@ function Show-SPkgPackageTool {
 
     $form = New-Object System.Windows.Forms.Form -Property @{
         Text            = 'Server Packaging Tool'
-        ClientSize      = New-Object System.Drawing.Size(460, 470)
+        ClientSize      = New-Object System.Drawing.Size(460, 700)
         StartPosition   = 'CenterScreen'
         FormBorderStyle = 'FixedDialog'
         MaximizeBox     = $false
@@ -495,10 +674,15 @@ function Show-SPkgPackageTool {
     }
     $y += 30
 
+    $preview = New-Object System.Windows.Forms.Button -Property @{
+        Text     = 'Refresh Preview'
+        Location = New-Object System.Drawing.Point(15, $y)
+        Size     = New-Object System.Drawing.Size(205, 32)
+    }
     $create = New-Object System.Windows.Forms.Button -Property @{
         Text     = 'Create Package'
-        Location = New-Object System.Drawing.Point(15, $y)
-        Size     = New-Object System.Drawing.Size(425, 32)
+        Location = New-Object System.Drawing.Point(235, $y)
+        Size     = New-Object System.Drawing.Size(205, 32)
     }
     $y += 40
 
@@ -507,8 +691,59 @@ function Show-SPkgPackageTool {
         Size      = New-Object System.Drawing.Size(425, 40)
         ForeColor = [System.Drawing.Color]::DimGray
     }
+    $y += 45
 
-    $form.Controls.AddRange(@($groupLabel, $groupBox, $upgradeCheck, $create, $status))
+    $previewLabel = New-Object System.Windows.Forms.Label -Property @{
+        Text     = 'Preview (nothing is created until you click Create Package):'
+        Location = New-Object System.Drawing.Point(15, $y)
+        AutoSize = $true
+    }
+    $previewBox = New-Object System.Windows.Forms.TextBox -Property @{
+        Location   = New-Object System.Drawing.Point(15, ($y + 20))
+        Size       = New-Object System.Drawing.Size(425, 155)
+        Multiline  = $true
+        ReadOnly   = $true
+        WordWrap   = $false
+        ScrollBars = 'Both'
+        BackColor  = [System.Drawing.Color]::White
+        Font       = New-Object System.Drawing.Font('Consolas', 8.5)
+    }
+
+    $form.Controls.AddRange(@($groupLabel, $groupBox, $upgradeCheck, $preview, $create, $status,
+            $previewLabel, $previewBox))
+
+    $currentPlan = [ref]$null
+
+    $refreshPreview = {
+        $sourcePath = $controls['Source Path'].Text.Trim()
+        if (-not $sourcePath) { return }
+        $status.ForeColor = [System.Drawing.Color]::DimGray
+        try {
+            $plan = Get-SPkgPackagePlan -SourcePath $sourcePath `
+                -PackageName $controls['Package Name'].Text.Trim() `
+                -Company $controls['Company'].Text.Trim() `
+                -Product $controls['Product'].Text.Trim() `
+                -Version $controls['Version'].Text.Trim() `
+                -DistributionPointGroupName $groupBox.Text.Trim() `
+                -IncludeUpgrade:$upgradeCheck.Checked `
+                -SiteCode $SiteCode
+            $currentPlan.Value = $plan
+            $previewBox.Text = Format-SPkgPackagePlan -Plan $plan
+            $status.Text = if ($plan.Warnings) {
+                "Preview ready with $($plan.Warnings.Count) warning(s)."
+            }
+            else {
+                'Preview ready.'
+            }
+            if ($plan.Warnings) { $status.ForeColor = [System.Drawing.Color]::DarkOrange }
+        }
+        catch {
+            $currentPlan.Value = $null
+            $previewBox.Text = ''
+            $status.ForeColor = [System.Drawing.Color]::Firebrick
+            $status.Text = $_.Exception.Message
+        }
+    }
 
     $populate = {
         $sourcePath = $controls['Source Path'].Text.Trim()
@@ -525,6 +760,7 @@ function Show-SPkgPackageTool {
             else {
                 'No .msi or .exe installer found in the source folder.'
             }
+            & $refreshPreview
         }
         catch {
             $status.Text = $_.Exception.Message
@@ -540,8 +776,24 @@ function Show-SPkgPackageTool {
             }
         })
     $controls['Source Path'].Add_Leave($populate)
+    $preview.Add_Click($refreshPreview)
+    $upgradeCheck.Add_CheckedChanged($refreshPreview)
+    $groupBox.Add_SelectedIndexChanged($refreshPreview)
 
     $create.Add_Click({
+            if (-not $currentPlan.Value) { & $refreshPreview }
+            if (-not $currentPlan.Value) { return }
+
+            $confirmation = [System.Windows.Forms.MessageBox]::Show(
+                (Format-SPkgPackagePlan -Plan $currentPlan.Value),
+                'Create this package?',
+                [System.Windows.Forms.MessageBoxButtons]::OKCancel,
+                [System.Windows.Forms.MessageBoxIcon]::Question)
+            if ($confirmation -ne [System.Windows.Forms.DialogResult]::OK) {
+                $status.Text = 'Cancelled.'
+                return
+            }
+
             $status.ForeColor = [System.Drawing.Color]::DimGray
             $status.Text = 'Creating package...'
             $form.Refresh()
@@ -607,5 +859,5 @@ function Show-SPkgPackageToolSta {
 #endregion
 
 Export-ModuleMember -Function Show-SPkgPackageTool, New-SPkgPackage, New-SPkgPackageScript,
-Get-SPkgSourceMetadata, Get-SPkgInstaller, Get-SPkgDistributionPointGroup, Connect-SPkgConfigMgr,
-Set-SPkgLogPath
+Get-SPkgPackagePlan, Format-SPkgPackagePlan, Get-SPkgSourceMetadata, Get-SPkgInstaller,
+Get-SPkgDistributionPointGroup, Connect-SPkgConfigMgr, Set-SPkgLogPath

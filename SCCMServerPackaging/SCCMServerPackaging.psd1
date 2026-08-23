@@ -10,6 +10,8 @@
         'Show-SPkgPackageTool',
         'New-SPkgPackage',
         'New-SPkgPackageScript',
+        'Get-SPkgPackagePlan',
+        'Format-SPkgPackagePlan',
         'Get-SPkgSourceMetadata',
         'Get-SPkgInstaller',
         'Get-SPkgDistributionPointGroup',

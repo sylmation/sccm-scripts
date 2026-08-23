@@ -68,6 +68,27 @@ New-SPkgPackage -SourcePath '\\192.168.25.214\Package_Source\Applications\Tim Ko
 `Get-SPkgSourceMetadata` (inspect only) and `New-SPkgPackageScript` (generate scripts without
 touching the site) are useful for dry runs; `New-SPkgPackage` also supports `-WhatIf`.
 
+## Preview
+
+The GUI shows a read-only preview of the whole package — derived metadata, detected installer and
+silent switches, which scripts would be written or kept, the exact program command lines, and the
+distribution target — and refreshes it whenever the source path, upgrade checkbox or distribution
+point group changes. **Create Package** re-shows the same plan for confirmation before anything is
+created. Warnings appear for a missing installer, a missing version, a non-UNC source path,
+existing scripts that will be reused, and a package name that already exists in the site.
+
+The same plan is available from the console:
+
+```powershell
+Get-SPkgPackagePlan -SourcePath '\\192.168.25.214\Package_Source\Applications\Tim Kosse\FileZilla 2.12.1.0' `
+                    -DistributionPointGroupName 'All Mangalore DPs' -IncludeUpgrade |
+    Format-SPkgPackagePlan
+```
+
+Add `-SkipSiteCheck` to skip the duplicate-package lookup when the ConfigMgr console is not
+available. `New-SPkgPackage` builds the same plan internally, so the preview is exactly what gets
+created rather than a separate rendering of it.
+
 ## What gets created
 
 In the source folder:
